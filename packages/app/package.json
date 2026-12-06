@@ -1,0 +1,20 @@
+{
+  "name": "@vivahlens/app",
+  "version": "0.0.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" }
+  },
+  "dependencies": {
+    "@vivahlens/adobe": "*",
+    "@vivahlens/core": "*",
+    "@vivahlens/delivery": "*",
+    "@vivahlens/faces": "*",
+    "@vivahlens/ingest": "*",
+    "@vivahlens/render": "*",
+    "jpeg-js": "^0.4.4",
+    "zod": "^3.23.0"
+  }
+}

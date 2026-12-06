@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { cullBatch } from "./cull.js";
-import { clippedShare, type GrayImage } from "./metrics.js";
+import type { GrayImage } from "../types.js";
+import { cullBatch, cullFromMetrics, cullMetrics } from "./cull.js";
+import { clippedShare } from "./metrics.js";
 
 const SIZE = 72;
 
@@ -41,6 +42,18 @@ describe("cullBatch", () => {
     ]);
     expect(r.kept).toEqual(["burst-2", "other"]);
     expect(r.rejected).toEqual([{ id: "burst-1", reason: "duplicate", keptInstead: "burst-2" }]);
+  });
+
+  it("does not call look-alike frames taken minutes apart a burst, and culls the same way from saved metrics", () => {
+    const items = [
+      { id: "a", image: frame({ noise: 30, seed: 1 }), time: 0 },
+      { id: "b", image: frame({ noise: 60, seed: 2 }), time: 5 * 60_000 },
+    ];
+    expect(cullBatch(items).kept).toEqual(["a", "b"]);
+    expect(cullBatch(items.map((i) => ({ ...i, time: 1000 }))).kept).toEqual(["b"]);
+    const metrics = items.map((i) => cullMetrics(i.id, i.image, i.time));
+    expect(metrics[0]!.hash).toMatch(/^[0-9a-f]{16}$/);
+    expect(cullFromMetrics(metrics)).toEqual(cullBatch(items));
   });
 
   it("between burst frames that are about equally sharp, keeps the one with less blown-out picture", () => {

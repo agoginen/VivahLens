@@ -11,8 +11,5 @@
     "@vivahlens/core": "*",
     "@vivahlens/ingest": "*",
     "jpeg-js": "^0.4.4"
-  },
-  "devDependencies": {
-    "@vivahlens/testkit": "*"
   }
 }

@@ -1,4 +1,4 @@
-import { nodeRunner, type Runner } from "@vivahlens/core";
+import { execFile } from "node:child_process";
 
 export interface OpenCommand {
   command: string;
@@ -11,11 +11,11 @@ export interface OpenOutcome {
   reason?: string;
 }
 
-/** Only the review page's own address (plain http on this computer) is ever handed to the system, so nothing else can be opened through this. */
+/** Only the page's own address (plain http on this computer) is ever handed to the system, so nothing else can be opened through this. */
 export const isLocalPageUrl = (url: string): boolean => {
   try {
     const parsed = new URL(url);
-    return parsed.protocol === "http:" && parsed.hostname === "127.0.0.1";
+    return parsed.protocol === "http:" && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost");
   } catch {
     return false;
   }
@@ -38,17 +38,27 @@ export function buildOpenCommand(platform: NodeJS.Platform, url: string): OpenCo
   }
 }
 
-/** Opens the review page in the default browser. A convenience: failing only means the person opens the address themselves. */
+export type Runner = (command: string, args: string[], timeoutMs: number) => Promise<{ code: number | null; startError?: string; timedOut?: boolean }>;
+
+const run: Runner = (command, args, timeoutMs) =>
+  new Promise((resolve) => {
+    const child = execFile(command, args, { timeout: timeoutMs, windowsHide: true }, (err) => {
+      if (err && "code" in err && typeof err.code === "string") return resolve({ code: null, startError: err.message });
+      if (err && (err as { killed?: boolean }).killed) return resolve({ code: null, timedOut: true });
+      resolve({ code: child.exitCode ?? (err ? 1 : 0) });
+    });
+  });
+
+/** Opens the page in the default browser. A convenience: failing only means the person opens the address themselves. */
 export async function openInBrowser(url: string, opts: { platform?: NodeJS.Platform; run?: Runner; timeoutMs?: number } = {}): Promise<OpenOutcome> {
-  if (!isLocalPageUrl(url)) return { opened: false, reason: "only the local review page can be opened this way" };
+  if (!isLocalPageUrl(url)) return { opened: false, reason: "only the local page can be opened this way" };
   const platform = opts.platform ?? process.platform;
   const command = buildOpenCommand(platform, url);
   if (!command) return { opened: false, reason: `opening a browser is not supported on ${platform}` };
   try {
-    const result = await (opts.run ?? nodeRunner)(command.command, command.args, { timeoutMs: opts.timeoutMs ?? 10_000 });
+    const result = await (opts.run ?? run)(command.command, command.args, opts.timeoutMs ?? 10_000);
     if (result.startError) return { opened: false, reason: `${command.command} could not be started: ${result.startError}` };
     if (result.timedOut) return { opened: false, reason: `${command.command} did not finish in time` };
-    // Windows' handler reports success with 0; a launcher that hands off to an already-running browser may exit non-zero on some systems.
     if (result.code !== 0) return { opened: false, reason: `${command.command} exited with ${result.code}` };
     return { opened: true };
   } catch (err) {

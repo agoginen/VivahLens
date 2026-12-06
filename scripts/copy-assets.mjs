@@ -1,10 +1,10 @@
-// Copies the files tsc does not build (the review page's scripts, styles and translations) next to the compiled code.
+// Copies the files tsc does not build (the page's scripts and styles) next to the compiled code.
 import { cpSync, existsSync, rmSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const assets = [["packages/review/src/client", "packages/review/dist/client"]];
+const assets = [["packages/app/src/client", "packages/app/dist/client"]];
 
 for (const [from, to] of assets) {
   const source = path.join(root, from);

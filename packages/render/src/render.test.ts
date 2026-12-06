@@ -63,10 +63,10 @@ describe("renderRecipe basics", () => {
     expect(renderRecipe(ramp, r).data).toEqual(renderRecipe(ramp, r).data);
   });
 
-  it("accounts for every recipe field: each is drawn or reported, and the schema's photo fields are all known", () => {
-    const photoFields = Object.keys(RecipeAdjustmentsSchema.shape).filter((f) => f !== "videoEdits");
-    expect([...photoFields].sort()).toEqual([...RENDER_FIELDS, "lutRef"].sort());
-    expect(unrenderedFields({ version: "1.0", assetType: "photo", adjustments: { lutRef: "warm.cube", exposure: 1, videoEdits: {} } })).toEqual(["lutRef", "videoEdits"]);
+  it("accounts for every recipe field: each is drawn, and the schema's fields are all known", () => {
+    const photoFields = Object.keys(RecipeAdjustmentsSchema.shape);
+    expect([...photoFields].sort()).toEqual([...RENDER_FIELDS].sort());
+    expect(unrenderedFields({ version: "1.0", assetType: "photo", adjustments: { exposure: 1 } })).toEqual([]);
   });
 });
 

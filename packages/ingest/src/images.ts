@@ -1,22 +1,39 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import jpeg from "jpeg-js";
-import { VivahError, type AssetRef, type GrayImage, type Preview } from "@vivahlens/core";
+import { imageStats, VivahError, type AssetRef, type GrayImage, type ImageStats, type Preview } from "@vivahlens/core";
 import { extractEmbeddedJpeg } from "./embeddedJpeg.js";
 import { readExif, type ExifInfo } from "./exif.js";
 import { findExifSegment } from "./exifSegment.js";
 import { applyOrientation, readOrientation, type Rgba } from "./orientation.js";
+import { findXmpPacket } from "./xmp.js";
 
 export const RAW_EXTENSIONS = [".cr2", ".cr3", ".nef", ".arw", ".raf", ".orf", ".dng", ".rw2"] as const;
 export const IMAGE_EXTENSIONS = [...RAW_EXTENSIONS, ".jpg", ".jpeg"] as const;
 
-/** Photo assets in a folder (non-recursive), sorted by name for a stable job order. */
-export async function scanFolder(dir: string): Promise<AssetRef[]> {
-  const entries = await fs.readdir(dir, { withFileTypes: true });
-  return entries
-    .filter((e) => e.isFile() && (IMAGE_EXTENSIONS as readonly string[]).includes(path.extname(e.name).toLowerCase()))
-    .map((e) => ({ id: e.name, kind: "photo" as const, path: path.join(dir, e.name) }))
-    .sort((a, b) => a.id.localeCompare(b.id));
+export const isImageFile = (name: string): boolean => (IMAGE_EXTENSIONS as readonly string[]).includes(path.extname(name).toLowerCase());
+
+const hidden = (name: string): boolean => name.startsWith(".") || name.startsWith("$") || name === "System Volume Information";
+
+/**
+ * Photo assets in a folder, sorted by path for a stable job order. With `recursive`, sub-folders are walked too (a card
+ * dump often has one folder per camera or per card), skipping hidden and system folders. Ids are the path relative to
+ * `dir`, which stays unique across sub-folders.
+ */
+export async function scanFolder(dir: string, opts: { recursive?: boolean; maxFiles?: number } = {}): Promise<AssetRef[]> {
+  const out: AssetRef[] = [];
+  const limit = opts.maxFiles ?? 50_000;
+  const walk = async (folder: string): Promise<void> => {
+    const entries = await fs.readdir(folder, { withFileTypes: true });
+    for (const e of entries) {
+      if (out.length >= limit) return;
+      const full = path.join(folder, e.name);
+      if (e.isFile() && isImageFile(e.name)) out.push({ id: path.relative(dir, full).split(path.sep).join("/"), kind: "photo", path: full });
+      else if (opts.recursive && e.isDirectory() && !hidden(e.name)) await walk(full);
+    }
+  };
+  await walk(dir);
+  return out.sort((a, b) => a.id.localeCompare(b.id));
 }
 
 function decodeEmbedded(embedded: Uint8Array, name: string): Rgba {
@@ -118,6 +135,51 @@ export interface Analysis {
   gray: GrayImage;
   scene: SceneStats;
   exif: ExifInfo;
+}
+
+/** Luminance of an RGBA picture as 8-bit grey. */
+export function toGray(img: Rgba): GrayImage {
+  const gray = new Uint8Array(img.width * img.height);
+  for (let i = 0; i < gray.length; i++) gray[i] = Math.round(0.299 * img.data[i * 4]! + 0.587 * img.data[i * 4 + 1]! + 0.114 * img.data[i * 4 + 2]!);
+  return { width: img.width, height: img.height, data: gray };
+}
+
+/** Everything the pipeline learns from one decode of a photo. */
+export interface PhotoAnalysis {
+  /** Size of the picture that was decoded (the JPEG, or a RAW file's embedded preview), upright. */
+  width: number;
+  height: number;
+  /** A JPEG at most `thumbEdge` on its long side, for the page and for face detection. */
+  thumb: Preview;
+  /** Small grey picture for sharpness and duplicate checks (thresholds are calibrated at 512 px). */
+  gray: GrayImage;
+  stats: ImageStats;
+  exif: ExifInfo;
+  /** Camera Raw develop settings carried in the file's XMP, when there are any (finished Lightroom exports). */
+  xmp?: string;
+}
+
+/**
+ * One decode that yields the thumbnail, the culling picture, the tone and colour measurements and the metadata. Decoding
+ * is the slow part of a job, so everything that needs pixels is taken from the same decode.
+ */
+export async function analyzePhoto(asset: AssetRef, opts: { thumbEdge?: number; quality?: number } = {}): Promise<PhotoAnalysis> {
+  const { bytes, embedded } = await readAsset(asset.path);
+  const full = decodeEmbedded(embedded, path.basename(asset.path));
+  const thumbEdge = opts.thumbEdge ?? 1024;
+  const thumb = downscale(full, thumbEdge);
+  const small = downscale(thumb, 512);
+  const encoded = jpeg.encode({ data: thumb.data, width: thumb.width, height: thumb.height }, opts.quality ?? 82);
+  const xmp = findXmpPacket(embedded);
+  return {
+    width: full.width,
+    height: full.height,
+    thumb: { mediaType: "image/jpeg", dataBase64: Buffer.from(encoded.data).toString("base64") },
+    gray: toGray(small),
+    stats: imageStats(small),
+    exif: readExif(bytes, embedded),
+    ...(xmp && { xmp }),
+  };
 }
 
 /** One decode that yields everything the pipeline needs before any LLM call: culling image, scene signature, EXIF. */

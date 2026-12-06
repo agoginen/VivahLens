@@ -1,11 +1,15 @@
-import { clippedShare, differenceHash, hammingDistance, laplacianVariance, type GrayImage } from "./metrics.js";
+import type { GrayImage } from "../types.js";
+import { clippedShare, differenceHash, hammingDistance, laplacianVariance } from "./metrics.js";
 
 export interface CullInput {
   id: string;
   image: GrayImage;
+  /** Capture time in ms. When given, only frames taken within `burstWindowMs` of each other can be near-duplicates. */
+  time?: number;
 }
 
-export type CullReason = "blurry" | "duplicate";
+/** Why a frame was set aside. `cullBatch` produces the first two; the pipeline adds the others from face and VIP checks. */
+export type CullReason = "blurry" | "duplicate" | "closed-eyes" | "not-selected";
 
 export interface CullResult {
   kept: string[];
@@ -18,6 +22,8 @@ export interface CullOptions {
   blurThreshold?: number;
   /** Hamming distance at or below this groups frames as near-duplicates. */
   duplicateDistance?: number;
+  /** Frames with capture times further apart than this are never grouped (default 4 s). */
+  burstWindowMs?: number;
 }
 
 /**
@@ -26,7 +32,24 @@ export interface CullOptions {
  */
 const NEAR_TIE = 0.85;
 
-type Frame = { id: string; score: number; hash: bigint; clipped: number };
+type Frame = { id: string; score: number; hash: bigint; clipped: number; time?: number };
+
+/** The numbers culling needs from a frame, so a job can be culled again later without decoding its pictures again. */
+export interface CullMetrics {
+  id: string;
+  /** Laplacian variance of the 512 px grey picture. */
+  sharpness: number;
+  /** 64-bit difference hash as 16 hex digits. */
+  hash: string;
+  /** Share of blown-out or crushed pixels. */
+  clipped: number;
+  time?: number;
+}
+
+/** Measures one frame for culling. */
+export function cullMetrics(id: string, image: GrayImage, time?: number): CullMetrics {
+  return { id, sharpness: laplacianVariance(image), hash: differenceHash(image).toString(16).padStart(16, "0"), clipped: clippedShare(image), ...(time !== undefined && { time }) };
+}
 
 /** The sharpest frame of a burst; among near-equals, the one with the least blown-out or crushed picture; then the sharper. */
 function bestOfBurst(group: readonly Frame[]): Frame {
@@ -36,23 +59,32 @@ function bestOfBurst(group: readonly Frame[]): Frame {
 
 /** Rejects blurry frames and keeps only the best frame of each near-duplicate group. Order is preserved. */
 export function cullBatch(items: readonly CullInput[], opts: CullOptions = {}): CullResult {
+  return cullFromMetrics(
+    items.map((item) => cullMetrics(item.id, item.image, item.time)),
+    opts,
+  );
+}
+
+/** `cullBatch` on frames that were measured earlier. */
+export function cullFromMetrics(items: readonly CullMetrics[], opts: CullOptions = {}): CullResult {
   const blurThreshold = opts.blurThreshold ?? 100;
   const dupDistance = opts.duplicateDistance ?? 6;
+  const window = opts.burstWindowMs ?? 4000;
 
   const scores: Record<string, number> = {};
   const rejected: CullResult["rejected"] = [];
   const sharp: Frame[] = [];
 
   for (const item of items) {
-    const score = laplacianVariance(item.image);
-    scores[item.id] = score;
-    if (score < blurThreshold) rejected.push({ id: item.id, reason: "blurry" });
-    else sharp.push({ id: item.id, score, hash: differenceHash(item.image), clipped: clippedShare(item.image) });
+    scores[item.id] = item.sharpness;
+    if (item.sharpness < blurThreshold) rejected.push({ id: item.id, reason: "blurry" });
+    else sharp.push({ id: item.id, score: item.sharpness, hash: BigInt(`0x${item.hash}`), clipped: item.clipped, ...(item.time !== undefined && { time: item.time }) });
   }
 
+  const near = (a: Frame, b: Frame): boolean => (a.time === undefined || b.time === undefined || Math.abs(a.time - b.time) <= window) && hammingDistance(a.hash, b.hash) <= dupDistance;
   const groups: Frame[][] = [];
   for (const frame of sharp) {
-    const group = groups.find((g) => g.some((m) => hammingDistance(m.hash, frame.hash) <= dupDistance));
+    const group = groups.find((g) => g.some((m) => near(m, frame)));
     if (group) group.push(frame);
     else groups.push([frame]);
   }

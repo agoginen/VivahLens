@@ -1,7 +1,25 @@
+import jpeg from "jpeg-js";
 import type { AssetRef, EditRecipe, Preview } from "@vivahlens/core";
-import { loadRgba, type Rgba } from "@vivahlens/ingest";
-import { encodeJpeg } from "./adapter.js";
-import { renderRecipe } from "./render.js";
+import { insertExif, loadExifSegment, loadRgba, patchExif, type Rgba } from "@vivahlens/ingest";
+import { renderRecipe, type RenderOptions } from "./render.js";
+
+/** Encodes a picture as a JPEG, optionally carrying the source's EXIF block (upright, with the new pixel size). */
+export function encodeJpeg(image: Rgba, quality: number, exif?: Uint8Array): Buffer {
+  const encoded = jpeg.encode({ data: image.data, width: image.width, height: image.height }, quality).data;
+  if (!exif) return Buffer.from(encoded);
+  return Buffer.from(insertExif(encoded, patchExif(exif, { orientation: 1, width: image.width, height: image.height })));
+}
+
+/**
+ * Draws a recipe onto a photo at full size (the JPEG, or a RAW file's embedded preview) and returns the finished JPEG with
+ * the camera's EXIF carried over. The built-in way to finish a photo when Adobe is not connected.
+ */
+export async function renderToJpeg(asset: AssetRef, recipe: EditRecipe, opts: RenderOptions & { quality?: number } = {}): Promise<Buffer> {
+  const source = await loadRgba(asset);
+  const exif = await loadExifSegment(asset).catch(() => undefined);
+  const { quality, ...render } = opts;
+  return encodeJpeg(renderRecipe(source, recipe, render), quality ?? 92, exif);
+}
 
 export interface PreviewRendererOptions {
   /** Long edge of the pictures that are drawn; smaller is faster. */

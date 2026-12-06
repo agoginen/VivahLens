@@ -1,6 +1,6 @@
-import jpeg from "jpeg-js";
+﻿import jpeg from "jpeg-js";
 import { describe, expect, it } from "vitest";
-import { makeExifSegment } from "@vivahlens/testkit";
+import { makeExifSegment } from "./exifFixture.js";
 import { findExifSegment, insertExif, patchExif } from "./exifSegment.js";
 import { readOrientation } from "./orientation.js";
 
@@ -70,3 +70,4 @@ describe("EXIF blocks", () => {
     expect(findExifSegment(new Uint8Array(0))).toBeUndefined();
   });
 });
+

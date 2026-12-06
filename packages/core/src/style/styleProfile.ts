@@ -1,14 +1,35 @@
 import { z } from "zod";
 import { RecipeAdjustmentsSchema, type RecipeAdjustments } from "../recipe/editRecipe.js";
 
+/** The look's measured targets: what the photographer's finished photos look like in numbers (see `ImageStats`). */
+export const StyleTargetsSchema = z.object({
+  meanL: z.number(),
+  stdL: z.number(),
+  p5L: z.number(),
+  p50L: z.number(),
+  p95L: z.number(),
+  meanA: z.number(),
+  meanB: z.number(),
+  meanChroma: z.number(),
+  clippedHigh: z.number(),
+  clippedLow: z.number(),
+});
+export type StyleTargets = z.infer<typeof StyleTargetsSchema>;
+
 export const StyleProfileSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   version: z.number().int().min(1),
-  /** Short natural-language description of the look, kept for the review UI and future prompts. */
+  /** Short description of the look, shown in the page. */
   summary: z.string(),
-  /** The photographer's typical adjustments; per-photo recipes start from here. */
+  /** The photographer's typical adjustments; every photo's recipe starts from here. */
   baseAdjustments: RecipeAdjustmentsSchema,
+  /** The measured look, when learned from reference photos; per-photo corrections steer toward it. */
+  targets: StyleTargetsSchema.optional(),
+  /** How many reference photos it was learned from. */
+  references: z.number().int().min(0).optional(),
+  /** Where the look came from: the sliders written into the references by Lightroom, their pixels, or the built-in sample. */
+  source: z.enum(["xmp", "pixels", "sample"]).optional(),
 });
 export type StyleProfile = z.infer<typeof StyleProfileSchema>;
 

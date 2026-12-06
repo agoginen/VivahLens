@@ -1,0 +1,19 @@
+{
+  "name": "@vivahlens/faces",
+  "version": "0.0.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" }
+  },
+  "dependencies": {
+    "@vivahlens/core": "*"
+  },
+  "peerDependencies": {
+    "@vladmandic/human": ">=3.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@vladmandic/human": { "optional": true }
+  }
+}

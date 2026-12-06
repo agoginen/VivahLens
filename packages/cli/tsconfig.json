@@ -3,16 +3,5 @@
   "compilerOptions": { "outDir": "dist", "rootDir": "src" },
   "include": ["src"],
   "exclude": ["src/**/*.test.ts"],
-  "references": [
-    { "path": "../core" },
-    { "path": "../delivery" },
-    { "path": "../ingest" },
-    { "path": "../adapter-xmp" },
-    { "path": "../adapter-rawtherapee" },
-    { "path": "../adapter-darktable" },
-    { "path": "../lightroom" },
-    { "path": "../render" },
-    { "path": "../review" },
-    { "path": "../video" }
-  ]
+  "references": [{ "path": "../app" }]
 }

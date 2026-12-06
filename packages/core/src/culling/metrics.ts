@@ -1,9 +1,4 @@
-export interface GrayImage {
-  width: number;
-  height: number;
-  /** 8-bit luminance, row-major, width * height bytes. */
-  data: Uint8Array;
-}
+import type { GrayImage } from "../types.js";
 
 /** Variance of the 4-neighbour Laplacian: low values mean a blurry frame. */
 export function laplacianVariance(img: GrayImage): number {

@@ -2,7 +2,6 @@ import { z } from "zod";
 
 const slider = z.number().min(-100).max(100);
 const pct = z.number().min(0).max(100);
-const triple = z.tuple([z.number(), z.number(), z.number()]);
 
 export const HSL_COLORS = ["red", "orange", "yellow", "green", "aqua", "blue", "purple", "magenta"] as const;
 export type HslColor = (typeof HSL_COLORS)[number];
@@ -59,23 +58,6 @@ const adjustments = z
     sharpening: z
       .object({ amount: z.number().min(0).max(150), radius: z.number().min(0.5).max(3) })
       .partial(),
-    lutRef: z.string(),
-    videoEdits: z
-      .object({
-        cuts: z.array(
-          z.object({
-            clipId: z.string(),
-            inSec: z.number().min(0),
-            outSec: z.number().min(0),
-            transitionIn: z.enum(["none", "cut", "crossfade", "dip-to-black"]).optional(),
-          }),
-        ),
-        colorGrade: z.string(),
-        cdl: z
-          .object({ slope: triple, offset: triple, power: triple, saturation: z.number() })
-          .partial(),
-      })
-      .partial(),
   })
   .partial();
 
@@ -83,7 +65,7 @@ export const RecipeAdjustmentsSchema = adjustments;
 
 export const EditRecipeSchema = z.object({
   version: z.literal("1.0"),
-  assetType: z.enum(["photo", "video"]),
+  assetType: z.literal("photo"),
   sourceStyleProfileId: z.string().optional(),
   adjustments: RecipeAdjustmentsSchema,
   confidence: z.number().min(0).max(1).optional(),
