@@ -3,13 +3,15 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker, type ResourceLimits } from "node:worker_threads";
-import { VivahError, type AssetRef, type EditRecipe, type ErrorCode, type ImageStats, type Rgba } from "@vivahlens/core";
-import type { DetectedFace } from "@vivahlens/faces";
-import type { FacesReply, FacesRequest } from "./facesWorker.js";
-import type { Analyzed, Finished, WorkerReply, WorkerRequest } from "./worker.js";
+import { VivahError, type AssetRef, type EditRecipe, type ErrorCode, type ImageStats } from "@vivahlens/core";
+import type { Analyzed, Finished, WorkerRequest } from "./worker.js";
+
+type Box = [number, number, number, number];
+/** `Omit` over each member of a union, not over their intersection. */
+type WithoutId<T> = T extends { id: number } ? Omit<T, "id"> : never;
+type Request = WithoutId<WorkerRequest>;
 
 const WORKER_FILE = workerPath("worker.js");
-const FACES_FILE = workerPath("facesWorker.js");
 const DEFAULT_LIMITS: ResourceLimits = { maxOldGenerationSizeMb: 2048 };
 
 /** The compiled worker next to this module; when running from TypeScript source (tests), the one in `dist`. */
@@ -18,11 +20,6 @@ function workerPath(name: string): string {
   if (existsSync(beside)) return beside;
   return fileURLToPath(new URL(`../../dist/workers/${name}`, import.meta.url));
 }
-
-type Box = [number, number, number, number];
-/** Omit over each member of a union, not over their intersection. */
-type WithoutId<T> = T extends { id: number } ? Omit<T, "id"> : never;
-type Request = WithoutId<WorkerRequest>;
 
 interface Task {
   id: number;
@@ -36,14 +33,14 @@ interface Slot {
   task?: Task;
 }
 
-/** Workers for this computer: leave a core for the server, the browser and the face detector. */
+/** Workers for this computer: leave a core for the server and the browser. */
 export function defaultWorkers(): number {
-  return Math.max(1, Math.min(6, os.availableParallelism() - 2));
+  return Math.max(1, Math.min(6, os.availableParallelism() - 1));
 }
 
 /**
- * Runs decoding and rendering on worker threads. A camera preview takes about a second to decode in JavaScript, so spreading
- * the work over cores is what makes a 2,000-photo dump finish in minutes. A worker that dies on a damaged file fails that
+ * Runs decoding and drawing on worker threads. A camera preview takes about a second to decode in JavaScript, so spreading
+ * the work over cores is what makes a 2,000-photo dump read in minutes. A worker that dies on a damaged file fails that
  * one photo and is replaced.
  */
 export class WorkerPool {
@@ -57,24 +54,24 @@ export class WorkerPool {
     private readonly workerFile = WORKER_FILE,
   ) {}
 
-  analyze(asset: AssetRef, thumbFile: string): Promise<Analyzed> {
-    return this.submit({ op: "analyze", asset, thumbFile }) as Promise<Analyzed>;
-  }
-
-  render(asset: AssetRef, recipe: EditRecipe, outFile: string, thumbFile: string, faceBoxes?: Box[]): Promise<Finished> {
-    return this.submit({ op: "render", asset, recipe, outFile, thumbFile, ...(faceBoxes && { faceBoxes }) }) as Promise<Finished>;
+  analyze(asset: AssetRef, thumbFile: string, smallFile: string): Promise<Analyzed> {
+    return this.submit({ op: "analyze", asset, thumbFile, smallFile }) as Promise<Analyzed>;
   }
 
   finish(jpegFile: string, thumbFile: string, faceBoxes?: Box[]): Promise<Finished> {
     return this.submit({ op: "finish", jpegFile, thumbFile, ...(faceBoxes && { faceBoxes }) }) as Promise<Finished>;
   }
 
+  preview(thumbFile: string, recipe: EditRecipe, outFile: string): Promise<void> {
+    return this.submit({ op: "preview", thumbFile, recipe, outFile }) as Promise<void>;
+  }
+
   crop(jpegFile: string, outFile: string, box: Box, size = 256): Promise<void> {
     return this.submit({ op: "crop", jpegFile, outFile, box, size }) as Promise<void>;
   }
 
-  reference(asset: AssetRef): Promise<{ stats: ImageStats; xmp?: string }> {
-    return this.submit({ op: "reference", asset }) as Promise<{ stats: ImageStats; xmp?: string }>;
+  reference(asset: AssetRef, outFile: string): Promise<{ stats: ImageStats; xmp?: string }> {
+    return this.submit({ op: "reference", asset, outFile }) as Promise<{ stats: ImageStats; xmp?: string }>;
   }
 
   private submit(request: Request): Promise<unknown> {
@@ -100,12 +97,12 @@ export class WorkerPool {
     const worker = new Worker(this.workerFile, { resourceLimits: DEFAULT_LIMITS });
     const slot: Slot = { worker };
     this.slots.push(slot);
-    worker.on("message", (reply: WorkerReply) => {
+    worker.on("message", (reply: { id: number; ok: boolean; result?: unknown; code?: string; message?: string }) => {
       const task = slot.task;
       if (!task || task.id !== reply.id) return;
       slot.task = undefined;
       if (reply.ok) task.resolve(reply.result);
-      else task.reject(new VivahError(reply.code as ErrorCode, reply.message));
+      else task.reject(new VivahError(reply.code as ErrorCode, reply.message ?? "worker failed"));
       this.pump();
     });
     const died = (why: string) => {
@@ -133,66 +130,5 @@ export class WorkerPool {
         await slot.worker.terminate();
       }),
     );
-  }
-}
-
-/** The face detector on its own thread. One picture at a time; the model is loaded on the first call. */
-export class FaceWorker {
-  private worker: Worker | undefined;
-  private pending = new Map<number, { resolve(v: unknown): void; reject(e: Error): void }>();
-  private nextId = 1;
-  private chain: Promise<unknown> = Promise.resolve();
-  backend: string | undefined;
-
-  constructor(private readonly workerFile = FACES_FILE) {}
-
-  /** Loads the models. Rejects with an installation hint when the optional face library is missing. */
-  async start(): Promise<{ backend: string }> {
-    const result = (await this.call({ op: "start" })) as { backend: string };
-    this.backend = result.backend;
-    return result;
-  }
-
-  detect(image: Rgba): Promise<DetectedFace[]> {
-    const next = this.chain.then(() => this.call({ op: "detect", width: image.width, height: image.height, data: image.data }, [image.data.buffer as ArrayBuffer]));
-    this.chain = next.catch(() => undefined);
-    return next as Promise<DetectedFace[]>;
-  }
-
-  private call(request: WithoutId<FacesRequest>, transfer: ArrayBuffer[] = []): Promise<unknown> {
-    const worker = this.ensure();
-    const id = this.nextId++;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      worker.postMessage({ ...request, id }, transfer);
-    });
-  }
-
-  private ensure(): Worker {
-    if (this.worker) return this.worker;
-    const worker = new Worker(this.workerFile, { resourceLimits: { maxOldGenerationSizeMb: 3072 } });
-    worker.on("message", (reply: FacesReply) => {
-      const p = this.pending.get(reply.id);
-      if (!p) return;
-      this.pending.delete(reply.id);
-      if (reply.ok) p.resolve(reply.result);
-      else p.reject(new VivahError("FACES_UNAVAILABLE", reply.message));
-    });
-    const died = (why: string) => {
-      if (this.worker !== worker) return;
-      this.worker = undefined;
-      for (const p of this.pending.values()) p.reject(new VivahError("FACES_UNAVAILABLE", `The face detector stopped (${why})`));
-      this.pending.clear();
-    };
-    worker.on("error", (err) => died(err.message));
-    worker.on("exit", (code) => died(`exit code ${code}`));
-    this.worker = worker;
-    return worker;
-  }
-
-  async close(): Promise<void> {
-    const worker = this.worker;
-    this.worker = undefined;
-    await worker?.terminate();
   }
 }

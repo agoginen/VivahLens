@@ -9,7 +9,7 @@ export interface CullInput {
 }
 
 /** Why a frame was set aside. `cullBatch` produces the first two; the pipeline adds the others from face and VIP checks. */
-export type CullReason = "blurry" | "duplicate" | "closed-eyes" | "not-selected";
+export type CullReason = "blurry" | "duplicate" | "closed-eyes" | "not-selected" | "quality";
 
 export interface CullResult {
   kept: string[];
@@ -63,6 +63,28 @@ export function cullBatch(items: readonly CullInput[], opts: CullOptions = {}): 
     items.map((item) => cullMetrics(item.id, item.image, item.time)),
     opts,
   );
+}
+
+/**
+ * Frames that look alike and were taken within moments of each other: the bursts a photographer fires at one moment.
+ * Each group is in input order; singletons are included. Blurry frames are grouped too (someone else decides their fate).
+ */
+export function groupBursts(items: readonly CullMetrics[], opts: Pick<CullOptions, "duplicateDistance" | "burstWindowMs"> = {}): CullMetrics[][] {
+  const dupDistance = opts.duplicateDistance ?? 6;
+  const window = opts.burstWindowMs ?? 4000;
+  const hashes = items.map((i) => BigInt(`0x${i.hash}`));
+  const near = (a: number, b: number): boolean => {
+    const ta = items[a]!.time;
+    const tb = items[b]!.time;
+    return (ta === undefined || tb === undefined || Math.abs(ta - tb) <= window) && hammingDistance(hashes[a]!, hashes[b]!) <= dupDistance;
+  };
+  const groups: number[][] = [];
+  items.forEach((_, index) => {
+    const group = groups.find((g) => g.some((m) => near(m, index)));
+    if (group) group.push(index);
+    else groups.push([index]);
+  });
+  return groups.map((g) => g.map((i) => items[i]!));
 }
 
 /** `cullBatch` on frames that were measured earlier. */

@@ -3,28 +3,26 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import jpeg from "jpeg-js";
 import { cullMetrics, imageStats, srgbToLab, VivahError, type AssetRef, type CullMetrics, type EditRecipe, type ImageStats, type Rgba } from "@vivahlens/core";
-import { analyzePhoto, applyOrientation, downscale, loadExifSegment, loadRgba, readOrientation, type ExifInfo } from "@vivahlens/ingest";
+import { analyzePhoto, applyOrientation, downscale, readOrientation, type ExifInfo } from "@vivahlens/ingest";
 import { encodeJpeg, renderRecipe } from "@vivahlens/render";
 
 type Box = [number, number, number, number];
 
 /** What a worker is asked to do. Everything that decodes or draws pixels runs here, off the server's thread. */
 export type WorkerRequest =
-  | { id: number; op: "analyze"; asset: AssetRef; thumbFile: string; thumbEdge?: number }
-  | { id: number; op: "render"; asset: AssetRef; recipe: EditRecipe; outFile: string; thumbFile: string; faceBoxes?: Box[]; quality?: number; thumbEdge?: number }
-  | { id: number; op: "finish"; jpegFile: string; thumbFile: string; faceBoxes?: Box[]; thumbEdge?: number }
+  | { id: number; op: "analyze"; asset: AssetRef; thumbFile: string; smallFile: string }
+  | { id: number; op: "finish"; jpegFile: string; thumbFile: string; faceBoxes?: Box[] }
+  | { id: number; op: "preview"; thumbFile: string; recipe: EditRecipe; outFile: string }
   | { id: number; op: "crop"; jpegFile: string; outFile: string; box: Box; size: number }
-  | { id: number; op: "reference"; asset: AssetRef };
+  | { id: number; op: "reference"; asset: AssetRef; outFile: string };
 
-/** One photo read: its thumbnail is on disk, and the pixels of the thumbnail come back for face detection. */
+/** One photo read: thumbnails on disk, measurements and metadata back. */
 export interface Analyzed {
   width: number;
   height: number;
   stats: ImageStats;
   exif: ExifInfo;
   cull: CullMetrics;
-  /** The thumbnail's pixels, RGBA, for the face detector (transferred, not copied). */
-  thumb: { width: number; height: number; data: Uint8Array };
 }
 
 /** A finished photo: how it looks, with its small copy written to `thumbFile`. */
@@ -37,6 +35,9 @@ export interface Finished {
 }
 
 export type WorkerReply = { id: number; ok: true; result: unknown } | { id: number; ok: false; code: string; message: string };
+
+const THUMB_EDGE = 1024;
+const SMALL_EDGE = 512;
 
 const decodeJpeg = (bytes: Uint8Array): Rgba => {
   const img = jpeg.decode(bytes, { useTArray: true, formatAsRGBA: true, maxMemoryUsageInMB: 2048 });
@@ -69,40 +70,28 @@ async function writeFile(file: string, bytes: Uint8Array): Promise<void> {
   await fs.writeFile(file, bytes);
 }
 
-async function finished(image: Rgba, thumbFile: string, thumbEdge: number, faceBoxes?: Box[]): Promise<Finished> {
-  const thumb = downscale(image, thumbEdge);
-  await writeFile(thumbFile, encodeJpeg(thumb, 82));
-  const faceL = faceBoxes?.length ? faceLightness(thumb, faceBoxes) : undefined;
-  return { width: image.width, height: image.height, stats: imageStats(downscale(thumb, 512)), ...(faceL !== undefined && { faceL }) };
-}
-
-async function analyze(req: Extract<WorkerRequest, { op: "analyze" }>): Promise<{ result: Analyzed; transfer: ArrayBuffer[] }> {
-  const a = await analyzePhoto(req.asset, { thumbEdge: req.thumbEdge ?? 1024 });
+async function analyze(req: Extract<WorkerRequest, { op: "analyze" }>): Promise<Analyzed> {
+  const a = await analyzePhoto(req.asset, { thumbEdge: THUMB_EDGE });
   const thumbBytes = Buffer.from(a.thumb.dataBase64, "base64");
   await writeFile(req.thumbFile, thumbBytes);
-  const thumb = decodeJpeg(thumbBytes);
+  const small = downscale(decodeJpeg(thumbBytes), SMALL_EDGE);
+  await writeFile(req.smallFile, encodeJpeg(small, 80));
   const time = a.exif.capturedAt ? Date.parse(a.exif.capturedAt) : undefined;
-  const result: Analyzed = {
-    width: a.width,
-    height: a.height,
-    stats: a.stats,
-    exif: a.exif,
-    cull: cullMetrics(req.asset.id, a.gray, time !== undefined && Number.isFinite(time) ? time : undefined),
-    thumb: { width: thumb.width, height: thumb.height, data: thumb.data },
-  };
-  return { result, transfer: [thumb.data.buffer as ArrayBuffer] };
-}
-
-async function render(req: Extract<WorkerRequest, { op: "render" }>): Promise<Finished> {
-  const source = await loadRgba(req.asset);
-  const exif = await loadExifSegment(req.asset).catch(() => undefined);
-  const out = renderRecipe(source, req.recipe);
-  await writeFile(req.outFile, encodeJpeg(out, req.quality ?? 92, exif));
-  return finished(out, req.thumbFile, req.thumbEdge ?? 1024, req.faceBoxes);
+  return { width: a.width, height: a.height, stats: a.stats, exif: a.exif, cull: cullMetrics(req.asset.id, a.gray, time !== undefined && Number.isFinite(time) ? time : undefined) };
 }
 
 async function finish(req: Extract<WorkerRequest, { op: "finish" }>): Promise<Finished> {
-  return finished(decodeJpeg(await fs.readFile(req.jpegFile)), req.thumbFile, req.thumbEdge ?? 1024, req.faceBoxes);
+  const image = decodeJpeg(await fs.readFile(req.jpegFile));
+  const thumb = downscale(image, THUMB_EDGE);
+  await writeFile(req.thumbFile, encodeJpeg(thumb, 82));
+  const faceL = req.faceBoxes?.length ? faceLightness(thumb, req.faceBoxes) : undefined;
+  return { width: image.width, height: image.height, stats: imageStats(downscale(thumb, SMALL_EDGE)), ...(faceL !== undefined && { faceL }) };
+}
+
+/** Draws the proposed settings onto the thumbnail: a preview of the look while Lightroom's own render is awaited. */
+async function preview(req: Extract<WorkerRequest, { op: "preview" }>): Promise<void> {
+  const thumb = decodeJpeg(await fs.readFile(req.thumbFile));
+  await writeFile(req.outFile, encodeJpeg(renderRecipe(thumb, req.recipe), 82));
 }
 
 /** A square crop around a face box (fractions of the picture), padded, written as a small JPEG. */
@@ -121,31 +110,31 @@ async function crop(req: Extract<WorkerRequest, { op: "crop" }>): Promise<void> 
   await writeFile(req.outFile, encodeJpeg(downscale({ width: w, height: h, data }, req.size), 85));
 }
 
-/** A reference photo for style learning: its measurements and any Lightroom settings it carries. */
+/** A reference photo for style learning: a small copy on disk, its measurements and any Lightroom settings it carries. */
 async function reference(req: Extract<WorkerRequest, { op: "reference" }>): Promise<{ stats: ImageStats; xmp?: string }> {
-  const a = await analyzePhoto(req.asset, { thumbEdge: 512 });
+  const a = await analyzePhoto(req.asset, { thumbEdge: SMALL_EDGE });
+  await writeFile(req.outFile, Buffer.from(a.thumb.dataBase64, "base64"));
   return { stats: a.stats, ...(a.xmp && { xmp: a.xmp }) };
 }
 
-async function handle(req: WorkerRequest): Promise<{ result: unknown; transfer?: ArrayBuffer[] }> {
+async function handle(req: WorkerRequest): Promise<unknown> {
   switch (req.op) {
     case "analyze":
       return analyze(req);
-    case "render":
-      return { result: await render(req) };
     case "finish":
-      return { result: await finish(req) };
+      return finish(req);
+    case "preview":
+      return preview(req);
     case "crop":
-      return { result: await crop(req) };
+      return crop(req);
     case "reference":
-      return { result: await reference(req) };
+      return reference(req);
   }
 }
 
 parentPort?.on("message", async (request: WorkerRequest) => {
   try {
-    const { result, transfer } = await handle(request);
-    parentPort!.postMessage({ id: request.id, ok: true, result } satisfies WorkerReply, transfer ?? []);
+    parentPort!.postMessage({ id: request.id, ok: true, result: await handle(request) } satisfies WorkerReply);
   } catch (err) {
     const code = err instanceof VivahError ? err.code : "ASSET_UNREADABLE";
     parentPort!.postMessage({ id: request.id, ok: false, code, message: err instanceof Error ? err.message : String(err) } satisfies WorkerReply);

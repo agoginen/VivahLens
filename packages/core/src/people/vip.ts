@@ -35,6 +35,12 @@ export const EVENT_ROLES: Record<EventType, { label: string; level: VipLevel }[]
   ],
 };
 
+/** The parts of the day an event usually has, for labelling the timeline. */
+export const EVENT_PARTS: Record<EventType, string[]> = {
+  wedding: ["Haldi", "Mehendi", "Sangeet", "Baraat", "Pheras", "Reception", "Portraits", "Details"],
+  birthday: ["Arrivals", "Cake", "Games", "Portraits", "Details"],
+};
+
 /** The default name and level for the n-th most photographed person (0-based) at an event. */
 export function defaultRole(event: EventType, rank: number): { label: string; level: VipLevel } {
   return EVENT_ROLES[event][rank] ?? { label: `Person ${rank + 1}`, level: "guest" };

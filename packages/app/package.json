@@ -11,10 +11,13 @@
     "@vivahlens/adobe": "*",
     "@vivahlens/core": "*",
     "@vivahlens/delivery": "*",
-    "@vivahlens/faces": "*",
+    "@vivahlens/imagen": "*",
     "@vivahlens/ingest": "*",
+    "@vivahlens/llm": "*",
+    "@vivahlens/rekognition": "*",
     "@vivahlens/render": "*",
     "jpeg-js": "^0.4.4",
+    "undici": "^7.0.0",
     "zod": "^3.23.0"
   }
 }

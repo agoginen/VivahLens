@@ -5,7 +5,9 @@
     { "path": "packages/ingest" },
     { "path": "packages/render" },
     { "path": "packages/delivery" },
-    { "path": "packages/faces" },
+    { "path": "packages/rekognition" },
+    { "path": "packages/llm" },
+    { "path": "packages/imagen" },
     { "path": "packages/adobe" },
     { "path": "packages/app" },
     { "path": "packages/cli" }

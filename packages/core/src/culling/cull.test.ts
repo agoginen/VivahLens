@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { GrayImage } from "../types.js";
-import { cullBatch, cullFromMetrics, cullMetrics } from "./cull.js";
+import { cullBatch, cullFromMetrics, cullMetrics, groupBursts } from "./cull.js";
 import { clippedShare } from "./metrics.js";
 
 const SIZE = 72;
@@ -54,6 +54,8 @@ describe("cullBatch", () => {
     const metrics = items.map((i) => cullMetrics(i.id, i.image, i.time));
     expect(metrics[0]!.hash).toMatch(/^[0-9a-f]{16}$/);
     expect(cullFromMetrics(metrics)).toEqual(cullBatch(items));
+    expect(groupBursts(metrics).map((g) => g.map((m) => m.id))).toEqual([["a"], ["b"]]);
+    expect(groupBursts(metrics.map((m) => ({ ...m, time: 1000 }))).map((g) => g.map((m) => m.id))).toEqual([["a", "b"]]);
   });
 
   it("between burst frames that are about equally sharp, keeps the one with less blown-out picture", () => {

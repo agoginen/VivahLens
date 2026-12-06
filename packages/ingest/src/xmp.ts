@@ -20,3 +20,38 @@ export function findXmpPacket(jpeg: Uint8Array): string | undefined {
   }
   return undefined;
 }
+
+/**
+ * A copy of the JPEG carrying `xmp` as its XMP packet (replacing any it had). Lightroom reads develop settings from a
+ * JPEG's own XMP, not from a sidecar file beside it, so this is how settings travel with a JPEG original.
+ */
+export function insertXmpPacket(jpeg: Uint8Array, xmp: string): Uint8Array {
+  const body = xmp.includes("<?xpacket") ? xmp : `<?xpacket begin="\uFEFF" id="W5M0MpCehiHzreSzNTczkc9d"?>\n${xmp.trim()}\n<?xpacket end="w"?>`;
+  const payload = Buffer.concat([Buffer.from(XMP_HEADER, "latin1"), Buffer.from(body, "utf8")]);
+  if (payload.length + 2 > 0xffff) throw new Error("The XMP packet is too large for one JPEG segment");
+  const segment = Buffer.alloc(4 + payload.length);
+  segment[0] = 0xff;
+  segment[1] = 0xe1;
+  segment.writeUInt16BE(payload.length + 2, 2);
+  payload.copy(segment, 4);
+
+  // Walk the header segments: drop an existing XMP segment, and insert ours after the EXIF segment (or right after SOI).
+  const parts: Uint8Array[] = [jpeg.subarray(0, 2)];
+  let i = 2;
+  let insertAt = -1;
+  while (i + 4 <= jpeg.length && jpeg[i] === 0xff) {
+    const marker = jpeg[i + 1]!;
+    if (marker === 0xda || marker === 0xd9) break;
+    const length = (jpeg[i + 2]! << 8) | jpeg[i + 3]!;
+    const end = Math.min(jpeg.length, i + 2 + length);
+    const isXmp = marker === 0xe1 && String.fromCharCode(...jpeg.subarray(i + 4, i + 4 + XMP_HEADER.length)) === XMP_HEADER;
+    const isExif = marker === 0xe1 && String.fromCharCode(...jpeg.subarray(i + 4, i + 8)) === "Exif";
+    if (!isXmp) parts.push(jpeg.subarray(i, end));
+    if (isExif) insertAt = parts.length;
+    i = end;
+  }
+  if (insertAt === -1) insertAt = 1;
+  parts.splice(insertAt, 0, segment);
+  parts.push(jpeg.subarray(i));
+  return Buffer.concat(parts);
+}

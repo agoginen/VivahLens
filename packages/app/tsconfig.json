@@ -3,5 +3,5 @@
   "compilerOptions": { "outDir": "dist", "rootDir": "src" },
   "include": ["src"],
   "exclude": ["src/**/*.test.ts", "src/client"],
-  "references": [{ "path": "../core" }, { "path": "../ingest" }, { "path": "../render" }, { "path": "../delivery" }, { "path": "../faces" }, { "path": "../adobe" }]
+  "references": [{ "path": "../core" }, { "path": "../ingest" }, { "path": "../render" }, { "path": "../delivery" }, { "path": "../rekognition" }, { "path": "../llm" }, { "path": "../imagen" }, { "path": "../adobe" }]
 }

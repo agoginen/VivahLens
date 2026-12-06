@@ -36,27 +36,30 @@ export async function scanFolder(dir: string, opts: { recursive?: boolean; maxFi
   return out.sort((a, b) => a.id.localeCompare(b.id));
 }
 
-function decodeEmbedded(embedded: Uint8Array, name: string): Rgba {
+/**
+ * Decodes the preview upright. Orientation comes from the preview's own EXIF when it has one; a RAW container that keeps
+ * it only in its own metadata (CR3, TIFF-based RAWs) supplies it through `containerOrientation`.
+ */
+function decodeEmbedded(embedded: Uint8Array, name: string, containerOrientation?: number): Rgba {
   try {
-    // Orientation is read from the preview's own EXIF; RAW containers that keep it only in the outer
-    // TIFF header still arrive unrotated (that value is exposed through `readExif` instead).
     const img = jpeg.decode(embedded, { useTArray: true, formatAsRGBA: true, maxMemoryUsageInMB: 1024 });
-    return applyOrientation({ width: img.width, height: img.height, data: img.data }, readOrientation(embedded));
+    const own = readOrientation(embedded);
+    return applyOrientation({ width: img.width, height: img.height, data: img.data }, own !== 1 ? own : (containerOrientation ?? 1));
   } catch (err) {
     throw new VivahError("ASSET_UNREADABLE", `Cannot decode preview of ${name}: ${(err as Error).message}`);
   }
 }
 
-async function readAsset(file: string): Promise<{ bytes: Uint8Array; embedded: Uint8Array }> {
+async function readAsset(file: string): Promise<{ bytes: Uint8Array; embedded: Uint8Array; exif: ExifInfo }> {
   const bytes = await fs.readFile(file);
   const embedded = extractEmbeddedJpeg(bytes);
   if (!embedded) throw new VivahError("ASSET_UNREADABLE", `No embedded JPEG preview found in ${path.basename(file)}`);
-  return { bytes, embedded };
+  return { bytes, embedded, exif: readExif(bytes, embedded) };
 }
 
 async function decodePreview(file: string): Promise<Rgba> {
-  const { embedded } = await readAsset(file);
-  return decodeEmbedded(embedded, path.basename(file));
+  const { embedded, exif } = await readAsset(file);
+  return decodeEmbedded(embedded, path.basename(file), exif.orientation);
 }
 
 /** Box-filter downscale so the long edge is at most `maxEdge`; never upscales. */
@@ -164,8 +167,8 @@ export interface PhotoAnalysis {
  * is the slow part of a job, so everything that needs pixels is taken from the same decode.
  */
 export async function analyzePhoto(asset: AssetRef, opts: { thumbEdge?: number; quality?: number } = {}): Promise<PhotoAnalysis> {
-  const { bytes, embedded } = await readAsset(asset.path);
-  const full = decodeEmbedded(embedded, path.basename(asset.path));
+  const { embedded, exif } = await readAsset(asset.path);
+  const full = decodeEmbedded(embedded, path.basename(asset.path), exif.orientation);
   const thumbEdge = opts.thumbEdge ?? 1024;
   const thumb = downscale(full, thumbEdge);
   const small = downscale(thumb, 512);
@@ -177,15 +180,15 @@ export async function analyzePhoto(asset: AssetRef, opts: { thumbEdge?: number; 
     thumb: { mediaType: "image/jpeg", dataBase64: Buffer.from(encoded.data).toString("base64") },
     gray: toGray(small),
     stats: imageStats(small),
-    exif: readExif(bytes, embedded),
+    exif,
     ...(xmp && { xmp }),
   };
 }
 
 /** One decode that yields everything the pipeline needs before any LLM call: culling image, scene signature, EXIF. */
 export async function loadAnalysis(asset: AssetRef, opts: { maxEdge?: number } = {}): Promise<Analysis> {
-  const { bytes, embedded } = await readAsset(asset.path);
-  const small = downscale(decodeEmbedded(embedded, path.basename(asset.path)), opts.maxEdge ?? 512);
+  const { embedded, exif } = await readAsset(asset.path);
+  const small = downscale(decodeEmbedded(embedded, path.basename(asset.path), exif.orientation), opts.maxEdge ?? 512);
   const gray = new Uint8Array(small.width * small.height);
   let r = 0;
   let b = 0;
@@ -201,6 +204,6 @@ export async function loadAnalysis(asset: AssetRef, opts: { maxEdge?: number } =
   return {
     gray: { width: small.width, height: small.height, data: gray },
     scene: { meanLuma, tempK },
-    exif: readExif(bytes, embedded),
+    exif,
   };
 }

@@ -1,10 +1,12 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import jpeg from "jpeg-js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { loadJob } from "./job.js";
+import { GeminiClient } from "@vivahlens/llm";
+import { RekognitionClient } from "@vivahlens/rekognition";
+import { loadJob, workingName } from "./job.js";
 import { defaultOutput, startServer, type RunningServer } from "./server.js";
 
 /** A JPEG with a brightness ramp (left to right, reversed, or split half and half so its hash differs) plus fine noise (sharp) or none (blurry), tinted by `tint`. */
@@ -29,6 +31,71 @@ function photo(opts: { noise: number; seed?: number; tint?: [number, number, num
   return Buffer.from(jpeg.encode({ data, width: size, height: size }, 92).data);
 }
 
+/** A scripted Rekognition: one face per photo; CAM-A photos share one person, CAM-B photos another. */
+function fakeRekognition() {
+  const calls: string[] = [];
+  const indexed = new Set<string>();
+  const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const target = (init?.headers as Record<string, string>)["x-amz-target"]!.replace("RekognitionService.", "");
+    const body = JSON.parse(init?.body as string) as Record<string, string>;
+    calls.push(target);
+    const json = (v: unknown) => new Response(JSON.stringify(v), { status: 200 });
+    if (target === "IndexFaces") {
+      const faceId = `face-${body.ExternalImageId}`;
+      indexed.add(faceId);
+      return json({ FaceRecords: [{ Face: { FaceId: faceId, ExternalImageId: body.ExternalImageId }, FaceDetail: { BoundingBox: { Left: 0.3, Top: 0.2, Width: 0.2, Height: 0.3 }, Confidence: 99.9, EyesOpen: { Value: true, Confidence: 98 }, Quality: { Brightness: 60, Sharpness: 70 }, Pose: { Yaw: 3 } } }] });
+    }
+    if (target === "SearchFaces") {
+      // The same camera group means the same person in this test dump (p1–p3 are CAM-A, p4–p5 CAM-B).
+      const who = (faceId: string) => (/p0?[123]$/.test(faceId) ? "A" : "B");
+      const matches = [...indexed].filter((f) => f !== body.FaceId && who(f) === who(body.FaceId!)).map((f) => ({ Similarity: 97, Face: { FaceId: f } }));
+      return json({ FaceMatches: matches });
+    }
+    return json({});
+  }) as typeof fetch;
+  return { client: new RekognitionClient({ region: "us-east-1", credentials: { accessKeyId: "a", secretAccessKey: "b" }, fetch: fetchImpl, sleep: async () => undefined }), calls };
+}
+
+/** A scripted Gemini: answers each kind of request plausibly from the prompt text; a tiny image means "blurry". */
+function fakeGemini() {
+  const kinds: string[] = [];
+  const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(init?.body as string) as { contents: { parts: ({ text?: string } | { inlineData?: { data: string } })[] }[] };
+    const parts = body.contents[0]!.parts;
+    const text = parts.map((p) => ("text" in p ? p.text : "")).join("\n");
+    const images = parts.filter((p): p is { inlineData: { data: string } } => "inlineData" in p);
+    let answer: unknown;
+    if (text.includes("culling a shoot")) {
+      kinds.push("judge");
+      const ids = [...text.matchAll(/Frame (p\d+):/g)].map((m) => m[1]!);
+      const groups = [...text.matchAll(/Group (g\d+): ([^\n]+)/g)].map((m) => ({ group: m[1]!, frame: m[2]!.split(", ")[0]! }));
+      // A flat, noiseless frame compresses to a much smaller JPEG: that is the "blurry" one.
+      const frames = ids.map((id, i) => {
+        const blurry = images[i]!.inlineData.data.length < 6000;
+        return { id, sharpSubject: blurry ? 0.1 : 0.9, eyesOpen: 1, expression: 0.8, composition: 0.7, technicalIssue: blurry ? "missed focus" : null, unusable: blurry };
+      });
+      answer = { frames, keep: groups };
+    } else if (text.includes("Name each part")) {
+      kinds.push("segments");
+      answer = { parts: [...text.matchAll(/Part (\d+) \(/g)].map((m) => ({ index: Number(m[1]), label: "Pheras" })) };
+    } else if (text.includes("Lightroom colourist")) {
+      kinds.push("style");
+      answer = { description: "Warm, soft, lifted shadows.", settings: { contrast: -8, shadows: 18, whiteBalance: { tempK: 9000 }, grain: { amount: 10, size: 25, roughness: 50 } } };
+    } else if (text.includes("Photo to finish")) {
+      kinds.push("frame");
+      answer = { exposure: 0.3, whiteBalance: { tempK: 6200, tint: 4 }, highlights: -20, shadows: 25, notes: "warm it up" };
+    } else if (text.includes("just finished to match")) {
+      kinds.push("qc");
+      answer = { styleMatch: 82, issues: [], retouch: false, note: "fine" };
+    } else {
+      kinds.push("other");
+      answer = { ok: true };
+    }
+    return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(answer) }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 1000 * Math.max(1, images.length), candidatesTokenCount: 50 } }), { status: 200 });
+  }) as typeof fetch;
+  return { client: new GeminiClient({ apiKey: "k", fetch: fetchImpl, sleep: async () => undefined }), kinds };
+}
+
 const root = mkdtempSync(path.join(tmpdir(), "vivah-app-"));
 const dump = path.join(root, "Card dump");
 const refs = path.join(root, "refs");
@@ -36,10 +103,20 @@ const studio = path.join(root, "studio");
 let server: RunningServer;
 let base: string;
 let token: string;
+const rek = fakeRekognition();
+const llm = fakeGemini();
 
 const api = async (method: string, route: string, body?: unknown) => {
-  const res = await fetch(`${base}${route}${route.includes("?") ? "&" : "?"}t=${token}`, { method, ...(body !== undefined && { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }) });
-  return { status: res.status, body: (await res.json().catch(() => ({}))) as any };
+  // The first request to a freshly started server can be refused while the whole suite is loading the machine; try again.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const res = await fetch(`${base}${route}${route.includes("?") ? "&" : "?"}t=${token}`, { method, ...(body !== undefined && { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }) });
+      return { status: res.status, body: (await res.json()) as any };
+    } catch (err) {
+      if (attempt >= 3) throw err;
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  }
 };
 
 const until = async (check: () => Promise<boolean>, what: string, ms = 60_000) => {
@@ -62,7 +139,7 @@ beforeAll(async () => {
   writeFileSync(path.join(dump, "CAM-B", "b1-burst.jpg"), photo({ noise: 60, seed: 4, tint: [0.8, 0.85, 1], split: true }));
   writeFileSync(path.join(dump, "notes.txt"), "ignored");
   for (let i = 0; i < 3; i++) writeFileSync(path.join(refs, `ref${i}.jpg`), photo({ noise: 40, seed: 10 + i, tint: [1.1, 1, 0.8] }));
-  server = await startServer({ port: 0, env: { VIVAHLENS_HOME: studio }, studioDir: studio });
+  server = await startServer({ port: 0, env: { VIVAHLENS_HOME: studio }, studioDir: studio, services: { rekognition: rek.client, llm: llm.client }, skipChecks: true });
   const url = new URL(server.url);
   base = `${url.protocol}//${url.host}`;
   token = url.searchParams.get("t")!;
@@ -85,10 +162,11 @@ describe("the five steps through the server", () => {
     expect((await fetch(`${base}/`)).status).toBe(401);
   });
 
-  it("reads the dump, offers people (or says why not), learns a style, runs and delivers", async () => {
+  it("reads the dump and groups people, learns a style, culls with the model, hands off to Lightroom, takes the export back and delivers", async () => {
     const start = await api("GET", "/api/state");
     expect(start.body.job).toBeNull();
-    expect(start.body.adobe.configured).toBe(false);
+    expect(start.body.services.aws).toMatchObject({ configured: true });
+    expect(start.body.services.imagen).toMatchObject({ configured: false });
 
     // Step 1
     const created = await api("POST", "/api/job", { eventType: "wedding", input: dump });
@@ -98,23 +176,28 @@ describe("the five steps through the server", () => {
     let s = (await api("GET", "/api/state")).body;
     expect(s.job.counts.raw).toBe(5);
     expect(s.job.failure).toBeUndefined();
-    const photos = (await api("GET", "/api/photos")).body.photos;
-    expect(photos.map((p: any) => p.name).sort()).toEqual(["CAM-A/a1.jpg", "CAM-A/a2.jpg", "CAM-A/a3-blurry.jpg", "CAM-B/b1-burst.jpg", "CAM-B/b1.jpg"]);
-    expect(existsSync(path.join(s.job.output, ".vivahlens", "thumbs", `${photos[0].id}.jpg`))).toBe(true);
-    expect(typeof s.job.faces.available).toBe("boolean");
+    expect(s.job.faces).toMatchObject({ available: true, detected: 5 });
+    expect(rek.calls.filter((c) => c === "IndexFaces")).toHaveLength(5);
+    expect(rek.calls.filter((c) => c === "SearchFaces")).toHaveLength(5);
 
-    // Step 2: naming people only matters when faces ran; the route must accept an empty list either way.
-    expect((await api("POST", "/api/people", { people: s.job.people.map((p: any) => ({ id: p.id, label: "Bride", level: "L1" })) })).status).toBe(200);
+    // Step 2: two people, the most photographed first with the event's roles; each photo knows who is in it.
+    expect(s.job.people.map((p: any) => [p.label, p.level, p.count])).toEqual([["Bride", "L1", 3], ["Groom", "L1", 2]]);
+    expect(existsSync(path.join(s.job.output, ".vivahlens", "faces", "person1.jpg"))).toBe(true);
+    const photos = (await api("GET", "/api/photos")).body.photos as any[];
+    expect(photos.find((p) => p.name === "CAM-B/b1.jpg").people).toEqual(["person2"]);
+    expect((await api("POST", "/api/people", { people: [{ id: "person2", label: "Groom's mother", level: "L2" }] })).status).toBe(200);
+    expect((await api("GET", "/api/state")).body.job.people[1]).toMatchObject({ label: "Groom's mother", level: "L2" });
 
-    // Step 3: learn from the warm references, saved to the studio.
+    // Step 3: the model reads the look from the references (they carry no Lightroom settings).
     const learned = await api("POST", "/api/style", { mode: "folder", folder: refs, name: "Warm test", save: true });
     expect(learned.status).toBe(200);
-    expect(learned.body.job.style.name).toBe("Warm test");
-    expect(learned.body.job.style.source).toBe("pixels");
-    expect(learned.body.styles.map((x: any) => x.name)).toContain("Warm test");
-    expect((await api("POST", "/api/run", {})).status).toBe(202);
+    expect(learned.body.job.style).toMatchObject({ name: "Warm test", source: "llm", summary: "Warm, soft, lifted shadows." });
+    expect(learned.body.job.referenceCount).toBe(3);
+    expect(learned.body.job.engine).toBe("sidecar");
+    expect(learned.body.estimate.lines.map((l: any) => l.what)).toEqual([expect.stringMatching(/^Gemini/)]);
 
-    // Step 4
+    // Step 4: cull with the model, then hand off to Lightroom through sidecars.
+    expect((await api("POST", "/api/run", {})).status).toBe(202);
     await until(async () => ["done", "failed", "scanned"].includes((await api("GET", "/api/state")).body.job.phase), "the run", 120_000);
     s = (await api("GET", "/api/state")).body;
     expect(s.job.failure).toBeUndefined();
@@ -122,48 +205,72 @@ describe("the five steps through the server", () => {
     expect(s.job.stages).toEqual({ ingest: "done", cull: "done", rank: "done", edit: "done", qc: "done", deliver: "done" });
     const after = (await api("GET", "/api/photos")).body.photos as any[];
     const byName = Object.fromEntries(after.map((p) => [p.name, p]));
-    expect(byName["CAM-A/a3-blurry.jpg"].state).toBe("cut");
-    expect(byName["CAM-A/a3-blurry.jpg"].cutReason).toBe("blurry");
+    expect(byName["CAM-A/a3-blurry.jpg"]).toMatchObject({ state: "cut", cutReason: "quality", cutNote: "missed focus" });
     const burst = [byName["CAM-B/b1.jpg"], byName["CAM-B/b1-burst.jpg"]];
-    expect(burst.map((p) => p.state).sort()).toEqual(["cut", "edited"]);
-    expect(burst.find((p) => p.state === "cut").cutReason).toBe("duplicate");
-    const edited = after.filter((p) => p.state === "edited");
-    expect(edited.length).toBe(3);
-    expect(s.job.counts).toMatchObject({ raw: 5, cut: 2, edited: 3 });
-    for (const p of edited) {
-      expect(p.level).toBe("L1");
-      expect(p.engine).toBe("local");
-      expect(p.recipe.whiteBalance.tempK).toBeGreaterThan(5500); // steered warm
-      expect(p.qc).toBeDefined();
+    expect(burst.map((p) => p.state).sort()).toEqual(["awaiting-export", "cut"]);
+    expect(burst.find((p) => p.state === "cut")).toMatchObject({ cutReason: "duplicate", keptInstead: burst.find((p) => p.state === "awaiting-export").id });
+    const waiting = after.filter((p) => p.state === "awaiting-export");
+    expect(waiting).toHaveLength(3);
+    expect(s.job.counts).toMatchObject({ raw: 5, cut: 2, awaiting: 3, edited: 0 });
+    expect(s.job.segments[0].label).toMatch(/^Pheras · /);
+    for (const p of waiting) {
+      expect(p.recipeSource).toBe("llm");
+      expect(p.recipe).toMatchObject({ exposure: 0.3, whiteBalance: { tempK: 6200, tint: 4 }, highlights: -20, shadows: 25, contrast: -8 });
+      expect(p.preview).toBe(true);
+      expect(existsSync(p.sidecar)).toBe(true);
+      expect(existsSync(p.sidecar.replace(/\.jpg$/i, ".xmp"))).toBe(true);
     }
-    expect(byName["CAM-B/b1.jpg"].recipe.whiteBalance.tempK).toBeGreaterThan(byName["CAM-A/a1.jpg"].recipe.whiteBalance.tempK); // the cool frame is warmed more
-    expect(existsSync(path.join(s.job.output, "gallery", "index.html"))).toBe(true);
-    expect(existsSync(path.join(s.job.output, "edited"))).toBe(true);
-    const full = await fetch(`${base}/api/file/${edited[0].id}?t=${token}`);
-    expect(full.headers.get("content-type")).toBe("image/jpeg");
-    expect(full.headers.get("content-disposition")).toContain("a1.jpg");
+    expect(byName["CAM-A/a1.jpg"].level).toBe("L1");
+    expect(burst.find((p) => p.state === "awaiting-export").level).toBe("L2");
+    expect(llm.kinds.filter((k) => k === "judge").length).toBeGreaterThan(0);
+    expect(llm.kinds).toContain("segments");
+    expect(llm.kinds.filter((k) => k === "frame")).toHaveLength(3);
+    const preview = await fetch(`${base}/api/after/${waiting[0].id}?t=${token}`);
+    expect(preview.headers.get("content-type")).toBe("image/jpeg");
 
-    // Step 5: review tools and the archive.
+    // The photographer exports from Lightroom into `edited`: here, the copies themselves stand in for the exports.
+    const editedDir = path.join(s.job.output, "edited");
+    mkdirSync(editedDir, { recursive: true });
+    for (const name of readdirSync(path.join(s.job.output, "for-lightroom")).filter((n) => n.endsWith(".jpg"))) copyFileSync(path.join(s.job.output, "for-lightroom", name), path.join(editedDir, name));
+    writeFileSync(path.join(editedDir, "stray.jpg"), photo({ noise: 10, size: 64 }));
+    const scanned = await api("POST", "/api/scan-edited", {});
+    expect(scanned.body).toMatchObject({ matched: 3, unmatched: ["stray.jpg"] });
+    s = scanned.body.state;
+    expect(s.job.counts).toMatchObject({ edited: 3, awaiting: 0 });
+    const delivered = (await api("GET", "/api/photos")).body.photos.filter((p: any) => p.state === "edited") as any[];
+    for (const p of delivered) {
+      expect(p.engine).toBe("sidecar");
+      expect(p.qc).toMatchObject({ ok: true, styleMatch: 82 });
+      expect(p.after).toBe(true);
+    }
+    expect(llm.kinds.filter((k) => k === "qc")).toHaveLength(3);
+    expect(existsSync(path.join(s.job.output, "gallery", "index.html"))).toBe(true);
+    const full = await fetch(`${base}/api/file/${delivered[0].id}?t=${token}`);
+    expect(full.headers.get("content-type")).toBe("image/jpeg");
+
+    // Step 5: review tools, the archive, bringing a cut frame back, and reopening the saved job.
     expect((await api("POST", "/api/approve", { ids: "all" })).status).toBe(200);
-    expect((await api("POST", "/api/retouch", { ids: [edited[0].id], on: true, note: "soften skin" })).status).toBe(200);
+    expect((await api("POST", "/api/retouch", { ids: [delivered[0].id], on: true, note: "soften skin" })).status).toBe(200);
     const reviewed = (await api("GET", "/api/photos")).body.photos as any[];
     expect(reviewed.filter((p) => p.approved)).toHaveLength(3);
-    expect(reviewed.find((p) => p.id === edited[0].id)).toMatchObject({ retouch: true, retouchNote: "soften skin" });
+    expect(reviewed.find((p) => p.id === delivered[0].id)).toMatchObject({ retouch: true, retouchNote: "soften skin" });
     const zip = await api("POST", "/api/zip", {});
     expect(zip.body.entries).toBe(3);
     expect(existsSync(zip.body.archives[0])).toBe(true);
 
-    // A cut frame can be brought back; it is edited and delivered too.
     const blurryId = byName["CAM-A/a3-blurry.jpg"].id;
     expect((await api("POST", "/api/restore", { ids: [blurryId] })).status).toBe(202);
-    await until(async () => (await api("GET", "/api/photos")).body.photos.find((p: any) => p.id === blurryId).state === "edited", "the restore");
-    expect((await api("GET", "/api/state")).body.job.counts.edited).toBe(4);
+    await until(async () => (await api("GET", "/api/photos")).body.photos.find((p: any) => p.id === blurryId).state === "awaiting-export", "the restore");
+    const restored = (await api("GET", "/api/photos")).body.photos.find((p: any) => p.id === blurryId);
+    expect(restored.restored).toBe(true);
+    expect(existsSync(path.join(s.job.output, "for-lightroom", `${workingName(restored)}.xmp`))).toBe(true);
 
-    // The job survives a restart.
     const saved = await loadJob(s.job.output);
     expect(saved?.phase).toBe("done");
-    expect(saved?.photos.filter((p) => p.state === "edited")).toHaveLength(4);
+    expect(saved?.photos.filter((p) => p.state === "edited")).toHaveLength(3);
+    expect(saved?.costs.rekognitionCalls).toBeGreaterThan(0);
     expect((await api("POST", "/api/reset", {})).body.job).toBeNull();
-    expect((await api("POST", "/api/job/open", { output: s.job.output })).body.job.counts.edited).toBe(4);
+    expect(rek.calls).toContain("DeleteCollection");
+    expect((await api("POST", "/api/job/open", { output: s.job.output })).body.job.counts.edited).toBe(3);
   }, 240_000);
 });

@@ -1,10 +1,12 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import {
-  clusterFaces,
+  clusterMatches,
   cullFromMetrics,
   defaultRole,
+  EVENT_PARTS,
   frameLevel,
+  groupBursts,
   learnStyle,
   levelOrder,
   qualityCheck,
@@ -13,39 +15,50 @@ import {
   selectForLevel,
   VivahError,
   type AssetRef,
+  type EditRecipe,
+  type FaceMatchEdge,
   type FaceObservation,
+  type ImageStats,
   type StyleProfile,
   type VipLevel,
 } from "@vivahlens/core";
-import { parseCrsToRecipe, recipeToXmp, type LightroomClient } from "@vivahlens/adobe";
-import { faceAvailability } from "@vivahlens/faces";
-import { RAW_EXTENSIONS, scanFolder } from "@vivahlens/ingest";
+import { parseCrsToRecipe, recipeToXmp } from "@vivahlens/adobe";
+import type { ImagePart } from "@vivahlens/llm";
+import { judgeFrames, labelSegments, proposeFrameSettings, proposeStyle, qualityVerdict } from "@vivahlens/llm";
+import { insertXmpPacket, RAW_EXTENSIONS, scanFolder } from "@vivahlens/ingest";
 import { writeGallery } from "./gallery.js";
-import { afterThumbFile, counts, editedDir, faceFile, log, saveJob, STAGES, thumbFile, type Job, type Photo, type PhotoFace, type StageId } from "./job.js";
-import type { FaceWorker, WorkerPool } from "./workers/pool.js";
+import { afterThumbFile, counts, editedDir, faceFile, forLightroomDir, JobSaver, log, previewFile, referenceFile, smallFile, STAGES, thumbFile, workingName, type Job, type Photo, type StageId } from "./job.js";
+import type { Services } from "./services.js";
+import type { WorkerPool } from "./workers/pool.js";
 
 export interface PipelineDeps {
   pool: WorkerPool;
-  faces: FaceWorker;
-  /** The Lightroom client when Adobe is signed in; the built-in renderer finishes photos otherwise. */
-  lightroom?(): Promise<LightroomClient | undefined>;
+  services: Services;
 }
 
-/** How many photos go through Lightroom at once. */
+/** How many cloud calls go out at once, per service. */
+const CLOUD_CONCURRENCY = 10;
 const ADOBE_CONCURRENCY = 3;
+/** Frames per culling request. */
+const JUDGE_BATCH = 8;
 /** People with fewer photos than this are not offered as cards. */
 const MIN_PERSON_PHOTOS = 2;
 const MAX_PEOPLE = 16;
 /** A gap this long between frames starts a new part of the day. */
 const SEGMENT_GAP_MS = 40 * 60_000;
-const SAVE_EVERY = 25;
-/** Eyes-open score below which a face counts as shut. */
-const EYES_SHUT = 0.25;
+/** Thumbnails sent when labelling the parts of the day. */
+const SEGMENT_SAMPLES = 40;
+/** Rekognition's confidence that eyes are shut, below which the frame is not called "eyes shut". */
+const EYES_SHUT_CONFIDENCE = 90;
+/** References shown to the model next to a frame. */
+const NEAREST_REFERENCES = 2;
+const MAX_REFERENCES = 80;
 
 const isAbort = (err: unknown): boolean => (err instanceof VivahError && err.code === "CANCELLED") || (err instanceof Error && err.name === "AbortError");
-const stopped = (signal: AbortSignal): never => {
+const stopped = (): never => {
   throw new VivahError("CANCELLED", "Stopped.");
 };
+const fatal = (err: unknown): boolean => err instanceof VivahError && ["AWS_AUTH", "LLM_AUTH", "IMAGEN_AUTH", "ADOBE_NOT_SIGNED_IN", "ADOBE_AUTH", "ADOBE_NOT_CONFIGURED"].includes(err.code);
 
 /** Runs `work` over `items` with at most `limit` in flight, stopping early when the signal aborts. */
 async function parallel<T>(items: readonly T[], limit: number, signal: AbortSignal, work: (item: T, index: number) => Promise<void>): Promise<void> {
@@ -58,25 +71,31 @@ async function parallel<T>(items: readonly T[], limit: number, signal: AbortSign
     }
   });
   await Promise.all(lanes);
-  if (signal.aborted) stopped(signal);
+  if (signal.aborted) stopped();
 }
 
 const asset = (p: Photo): AssetRef => ({ id: p.id, kind: "photo", path: p.path });
 const contentTypeOf = (file: string): string => ((RAW_EXTENSIONS as readonly string[]).includes(path.extname(file).toLowerCase()) ? "application/octet-stream" : "image/jpeg");
 const stamp = (ms: number): string => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "");
 const hhmm = (ms: number): string => new Date(ms).toTimeString().slice(0, 5);
+const image = async (file: string): Promise<ImagePart> => ({ mimeType: "image/jpeg", dataBase64: (await fs.readFile(file)).toString("base64") });
+const exists = (file: string): Promise<boolean> => fs.stat(file).then(() => true, () => false);
+
+/** How far apart two measured looks are, for picking the references that resemble a frame. */
+const distance = (a: ImageStats, b: ImageStats): number => Math.hypot((a.meanL - b.meanL) / 20, (a.stdL - b.stdL) / 15, (a.meanA - b.meanA) / 10, (a.meanB - b.meanB) / 10);
 
 /** Everything that happens to one job, from reading the dump to the gallery. One thing runs at a time per job. */
 export class Pipeline {
   private abort = new AbortController();
   private busy = false;
-  /** Face vectors from the scan, kept for this session only; the saved job keeps who each face belongs to. */
-  private observations: FaceObservation[] = [];
+  readonly saver: JobSaver;
 
   constructor(
     readonly job: Job,
     private readonly deps: PipelineDeps,
-  ) {}
+  ) {
+    this.saver = new JobSaver(job);
+  }
 
   get running(): boolean {
     return this.busy;
@@ -98,12 +117,27 @@ export class Pipeline {
     p.stage = stage;
     p.done = done;
     p.total = total;
+    this.saver.touch();
   }
 
-  /** Step 1: reads every photo in the dump (thumbnails, measurements, metadata) and finds the people in it. */
+  private spend(): void {
+    const { rekognition, llm } = this.deps.services;
+    const c = this.job.costs;
+    if (rekognition) c.rekognitionCalls = Object.values(rekognition.usage.calls).reduce((s, n) => s + n, 0);
+    if (llm) {
+      c.llmCalls = llm.usage.calls;
+      c.llmInputTokens = llm.usage.inputTokens;
+      c.llmOutputTokens = llm.usage.outputTokens;
+    }
+  }
+
+  // ---------- Step 1: read the dump, find the people ----------
+
   async scan(): Promise<void> {
     const signal = this.begin();
     const job = this.job;
+    const { pool, services } = this.deps;
+    const faces: FaceObservation[] = [];
     try {
       job.phase = "scanning";
       job.stages.ingest = "running";
@@ -114,109 +148,113 @@ export class Pipeline {
       const width = String(assets.length).length;
       job.photos = assets.map((a, i) => ({ id: `p${String(i + 1).padStart(width, "0")}`, name: a.id, path: a.path, state: "pending" as const }));
       this.progress("scan", 0, job.photos.length);
-      await saveJob(job);
+      await this.saver.flush();
 
-      const facesOn = await this.startFaces();
+      const rekognition = services.rekognition;
+      if (rekognition) {
+        job.faces = { available: true, detected: 0, collectionId: `vivahlens-${job.id}` };
+        await rekognition.createCollection(job.faces.collectionId!);
+        log(job, "Faces: Amazon Rekognition (thumbnails only).");
+      } else {
+        job.faces = { available: false, reason: "AWS is not configured, so faces are not grouped and every frame counts as L1.", detected: 0 };
+        log(job, job.faces.reason!);
+      }
+
       let done = 0;
-      await parallel(job.photos, this.deps.pool.size * 2, signal, async (photo) => {
+      await parallel(job.photos, Math.max(pool.size, CLOUD_CONCURRENCY), signal, async (photo) => {
         try {
-          const a = await this.deps.pool.analyze({ id: photo.id, kind: "photo", path: photo.path }, thumbFile(job.output, photo.id));
+          const a = await pool.analyze(asset(photo), thumbFile(job.output, photo.id), smallFile(job.output, photo.id));
           photo.width = a.width;
           photo.height = a.height;
           photo.stats = a.stats;
-          photo.cull = { ...a.cull, id: photo.id };
           photo.camera = [a.exif.make, a.exif.model].filter(Boolean).join(" ").trim() || undefined;
           photo.capturedAt = a.cull.time ?? (await fs.stat(photo.path).then((s) => s.mtimeMs).catch(() => undefined));
-          if (photo.cull) photo.cull.time = photo.capturedAt;
-          if (facesOn) {
-            try {
-              const faces = await this.deps.faces.detect(a.thumb);
-              photo.faces = faces.map((f) => ({ box: f.box, score: f.score, ...(f.eyesOpen !== undefined && { eyesOpen: f.eyesOpen }) }));
-              for (const f of faces) this.observations.push({ photoId: photo.id, embedding: f.embedding, box: f.box, score: f.score, ...(f.eyesOpen !== undefined && { eyesOpen: f.eyesOpen }) });
-              job.faces.detected += faces.length;
-            } catch (err) {
-              if (isAbort(err)) throw err;
-              log(job, `Faces skipped for ${photo.name}: ${(err as Error).message}`);
-            }
+          photo.cull = { ...a.cull, id: photo.id, ...(photo.capturedAt !== undefined && { time: photo.capturedAt }) };
+          if (rekognition) {
+            const found = await rekognition.indexFaces({ collectionId: job.faces.collectionId!, bytes: await fs.readFile(thumbFile(job.output, photo.id)), externalImageId: photo.id });
+            photo.faces = found.map((f) => {
+              const d = f.detail;
+              const box: [number, number, number, number] = [d.BoundingBox.Left, d.BoundingBox.Top, d.BoundingBox.Width, d.BoundingBox.Height];
+              faces.push({ faceId: f.faceId, photoId: photo.id, box, confidence: d.Confidence ?? 0 });
+              return {
+                faceId: f.faceId,
+                box,
+                confidence: d.Confidence ?? 0,
+                ...(d.EyesOpen && { eyesOpen: d.EyesOpen.Value, eyesOpenConfidence: d.EyesOpen.Confidence }),
+                ...(d.Quality?.Sharpness !== undefined && { sharpness: d.Quality.Sharpness }),
+                ...(d.Quality?.Brightness !== undefined && { brightness: d.Quality.Brightness }),
+                ...(d.Smile && { smile: d.Smile.Value }),
+                ...(d.Pose?.Yaw !== undefined && { yaw: d.Pose.Yaw }),
+              };
+            });
+            job.faces.detected += found.length;
           }
         } catch (err) {
-          if (isAbort(err)) throw err;
+          if (isAbort(err) || fatal(err)) throw err;
           photo.state = "failed";
           photo.error = err instanceof Error ? err.message : String(err);
           log(job, `Could not read ${photo.name}: ${photo.error}`);
         }
-        done++;
-        this.progress("scan", done, job.photos.length);
-        if (done % SAVE_EVERY === 0) await saveJob(job);
+        this.progress("scan", ++done, job.photos.length);
+        this.spend();
       });
 
-      this.progress("faces", 0, 1);
-      await this.groupPeople();
-      this.progress("faces", 1, 1);
+      if (rekognition && faces.length) {
+        this.progress("faces", 0, faces.length);
+        await this.groupPeople(faces, signal);
+      }
       job.stages.ingest = "done";
       job.phase = "scanned";
       const cameras = new Set(job.photos.map((p) => p.camera).filter(Boolean));
-      log(job, `${job.photos.length} files from ${cameras.size || 1} camera(s); ${job.people.length} people found.`);
+      log(job, `${job.photos.length} files from ${cameras.size || 1} camera(s); ${job.faces.detected} faces, ${job.people.length} people.`);
     } catch (err) {
       this.failed(err, "ingest");
     } finally {
       job.progress.finishedAt = Date.now();
+      this.spend();
       this.busy = false;
-      await saveJob(job);
+      await this.saver.flush();
     }
   }
 
-  private async startFaces(): Promise<boolean> {
+  /** Turns the faces seen during the scan into people cards: match every usable face against the collection, join the matches. */
+  private async groupPeople(faces: FaceObservation[], signal: AbortSignal): Promise<void> {
     const job = this.job;
-    const available = faceAvailability();
-    if (!available.ok) {
-      job.faces = { available: false, ...(available.reason && { reason: available.reason }), detected: 0 };
-      log(job, "Face grouping is off: the optional face library is not installed.");
-      return false;
-    }
-    try {
-      const { backend } = await this.deps.faces.start();
-      job.faces = { available: true, backend, detected: 0 };
-      log(job, `Face detector ready (${backend}).`);
-      return true;
-    } catch (err) {
-      job.faces = { available: false, reason: err instanceof Error ? err.message : String(err), detected: 0 };
-      log(job, `Face grouping is off: ${job.faces.reason}`);
-      return false;
-    }
-  }
-
-  /** Turns the faces seen during the scan into people cards, most photographed first, with the event's usual roles. */
-  private async groupPeople(): Promise<void> {
-    const job = this.job;
-    const clusters = clusterFaces(this.observations);
-    const byPhoto = new Map(job.photos.map((p) => [p.id, p]));
+    const rekognition = this.deps.services.rekognition!;
+    const collectionId = job.faces.collectionId!;
+    const usable = faces.filter((f) => f.confidence >= 90 && f.box[2] >= 0.03);
+    const edges: FaceMatchEdge[] = [];
+    let done = 0;
+    await parallel(usable, CLOUD_CONCURRENCY, signal, async (face) => {
+      try {
+        for (const m of await rekognition.searchFaces({ collectionId, faceId: face.faceId })) edges.push({ a: face.faceId, b: m.faceId, similarity: m.similarity });
+      } catch (err) {
+        if (isAbort(err) || fatal(err)) throw err;
+        log(job, `Face search skipped: ${(err as Error).message}`);
+      }
+      this.progress("faces", ++done, usable.length);
+    });
+    const clusters = clusterMatches(faces, edges);
+    const byFace = new Map(faces.map((f) => [f.faceId, f]));
     job.people = [];
     let rank = 0;
     for (const cluster of clusters) {
-      const photoIds = new Set(cluster.members.map((m) => this.observations[m]!.photoId));
-      if (photoIds.size < MIN_PERSON_PHOTOS || rank >= MAX_PEOPLE) break;
+      if (cluster.photoIds.length < MIN_PERSON_PHOTOS || rank >= MAX_PEOPLE) break;
       const id = `person${rank + 1}`;
       const role = defaultRole(job.eventType, rank);
-      // The clearest face of this person: the biggest, breaking ties by detector confidence.
-      const best = cluster.members.map((m) => this.observations[m]!).sort((a, b) => b.box[2] * b.score - a.box[2] * a.score)[0]!;
+      // The clearest face of this person: the biggest, then the most confident.
+      const best = cluster.faceIds.map((f) => byFace.get(f)!).sort((a, b) => b.box[2] * b.confidence - a.box[2] * a.confidence)[0]!;
       const thumb = faceFile(job.output, id);
-      try {
-        await this.deps.pool.crop(thumbFile(job.output, best.photoId), thumb, best.box);
-      } catch {
-        // No card picture; the card still works.
-      }
-      for (const m of cluster.members) {
-        const o = this.observations[m]!;
-        const face = byPhoto.get(o.photoId)?.faces?.find((f: PhotoFace) => f.box[0] === o.box[0] && f.box[1] === o.box[1]);
-        if (face) face.personId = id;
-      }
-      job.people.push({ id, label: role.label, level: role.level, count: photoIds.size, thumb });
+      await this.deps.pool.crop(thumbFile(job.output, best.photoId), thumb, best.box).catch(() => undefined);
+      const members = new Set(cluster.faceIds);
+      for (const photo of job.photos) for (const face of photo.faces ?? []) if (face.faceId && members.has(face.faceId)) face.personId = id;
+      job.people.push({ id, label: role.label, level: role.level, count: cluster.photoIds.length, thumb });
       rank++;
     }
   }
 
-  /** Step 2: the person's names and levels. */
+  // ---------- Step 2: who matters ----------
+
   setPeople(people: readonly { id: string; label: string; level: VipLevel }[]): void {
     for (const update of people) {
       const person = this.job.people.find((p) => p.id === update.id);
@@ -224,44 +262,63 @@ export class Pipeline {
       person.label = update.label.trim().slice(0, 60) || person.label;
       person.level = update.level;
     }
+    this.saver.touch();
   }
 
-  /** Step 3: learns the look from a folder of finished photos. */
+  // ---------- Step 3: the look ----------
+
+  /**
+   * Learns the look from a folder of finished photos. Lightroom's own settings inside the files win when most carry them;
+   * otherwise the model reads the look from the pictures; without a model, their pixel statistics do.
+   */
   async learnFromFolder(folder: string, name: string): Promise<StyleProfile> {
     const signal = this.begin();
     const job = this.job;
     try {
-      const refs = (await scanFolder(folder, { recursive: false })).filter((a) => /\.jpe?g$/i.test(a.path)).slice(0, 80);
+      const refs = (await scanFolder(folder, { recursive: false })).filter((a) => /\.jpe?g$/i.test(a.path)).slice(0, MAX_REFERENCES);
       if (refs.length === 0) throw new VivahError("ASSET_UNREADABLE", "No finished JPEGs were found in that folder.");
-      this.progress("idle", 0, refs.length);
+      this.progress("style", 0, refs.length);
       log(job, `Learning the look from ${refs.length} reference photo(s) in ${folder}`);
-      const measured: { stats: Awaited<ReturnType<WorkerPool["reference"]>>["stats"]; recipe?: ReturnType<typeof parseCrsToRecipe> }[] = [];
+      await fs.rm(path.join(job.output, ".vivahlens", "refs"), { recursive: true, force: true });
+      const measured: { stats: ImageStats; recipe?: EditRecipe; file: string }[] = [];
       let done = 0;
-      await parallel(refs, this.deps.pool.size, signal, async (ref) => {
+      await parallel(refs, this.deps.pool.size, signal, async (ref, index) => {
+        const file = referenceFile(job.output, index);
         try {
-          const r = await this.deps.pool.reference(ref);
+          const r = await this.deps.pool.reference(ref, file);
           const recipe = r.xmp ? parseCrsToRecipe(r.xmp) : undefined;
-          measured.push({ stats: r.stats, ...(recipe && { recipe }) });
+          measured.push({ stats: r.stats, file, ...(recipe && { recipe }) });
         } catch (err) {
           if (isAbort(err)) throw err;
           log(job, `Reference skipped: ${path.basename(ref.path)} (${(err as Error).message})`);
         }
-        this.progress("idle", ++done, refs.length);
+        this.progress("style", ++done, refs.length);
       });
       if (measured.length === 0) throw new VivahError("ASSET_UNREADABLE", "None of the reference photos could be read.");
-      const profile = learnStyle(measured, { id: `style-${Date.now().toString(36)}`, name });
+      job.references = measured.map((m) => ({ file: m.file, stats: m.stats }));
+
+      let profile = learnStyle(measured, { id: `style-${Date.now().toString(36)}`, name });
+      const llm = this.deps.services.llm;
+      if (profile.source !== "xmp" && llm) {
+        const sample = measured.filter((_, i) => i % Math.max(1, Math.ceil(measured.length / 12)) === 0).slice(0, 12);
+        const proposed = await proposeStyle(llm, { references: await Promise.all(sample.map((m) => image(m.file))) });
+        profile = { ...profile, baseAdjustments: proposed.adjustments, summary: proposed.description, source: "llm" };
+        this.spend();
+      }
       job.style = profile;
-      log(job, `Style learned: ${profile.summary}`);
+      log(job, `Style learned (${profile.source}): ${profile.summary}`);
       return profile;
     } finally {
       this.busy = false;
-      await saveJob(job);
+      await this.saver.flush();
     }
   }
 
   useStyle(profile: StyleProfile): void {
     this.job.style = profile;
+    if (profile.source !== "imagen" && this.job.engine === "imagen") this.job.engine = this.defaultEngine();
     log(this.job, `Style: ${profile.name}`);
+    this.saver.touch();
   }
 
   useSampleStyle(): StyleProfile {
@@ -269,85 +326,203 @@ export class Pipeline {
     return SAMPLE_STYLE;
   }
 
-  /** Step 4: cull, rank, edit, check and deliver. Resumable: photos already finished are kept. */
+  /** An Imagen profile is the style and the engine at once. */
+  useImagenProfile(profile: { key: number; name: string; type: string }): StyleProfile {
+    const style: StyleProfile = { id: `imagen-${profile.key}`, name: profile.name, version: 1, summary: `Imagen ${profile.type} profile "${profile.name}": Imagen edits every selected photo with it.`, baseAdjustments: {}, source: "imagen", imagenProfile: String(profile.key) };
+    this.job.style = style;
+    this.job.imagen = { ...this.job.imagen, profileKey: profile.key, profileName: profile.name };
+    this.job.engine = "imagen";
+    log(this.job, `Style: Imagen profile ${profile.name}`);
+    this.saver.touch();
+    return style;
+  }
+
+  /** The engine a job starts with: Imagen when its profile is the style, Adobe when signed in, else Lightroom sidecars. */
+  defaultEngine(): Job["engine"] {
+    if (this.job.style?.source === "imagen" && this.deps.services.imagen) return "imagen";
+    return "sidecar";
+  }
+
+  // ---------- Step 4: cull, rank, edit, check, deliver ----------
+
   async run(): Promise<void> {
     const signal = this.begin();
     const job = this.job;
     try {
       if (!job.style) throw new VivahError("EXPORT_FAILED", "Choose a style first.");
+      if (job.engine === "imagen" && !this.deps.services.imagen) throw new VivahError("IMAGEN_AUTH", "Imagen is not configured. Set IMAGEN_API_KEY in .env, or choose another engine.");
+      if (job.engine === "imagen" && job.style.source !== "imagen") throw new VivahError("EXPORT_FAILED", "The Imagen engine edits with an Imagen profile: choose one in step 3, or choose another engine.");
+      if (job.engine === "adobe") {
+        const adobe = this.deps.services.adobe;
+        if (!adobe || !(await adobe.auth.status()).signedIn) throw new VivahError("ADOBE_NOT_SIGNED_IN", "Sign in to Adobe from the page header, or choose another engine.");
+      }
       job.phase = "running";
       job.failure = undefined;
       job.progress.startedAt = Date.now();
       job.progress.finishedAt = undefined;
-      const lightroom = job.engine === "adobe" ? await this.deps.lightroom?.() : undefined;
-      if (job.engine === "adobe" && !lightroom) throw new VivahError("ADOBE_NOT_SIGNED_IN", "Sign in to Adobe, or choose the built-in editor.");
 
-      await this.stage("cull", signal, () => this.cull());
-      await this.stage("rank", signal, () => this.rank());
+      await this.stage("cull", signal, () => this.cull(signal));
+      await this.stage("rank", signal, () => this.rank(signal));
       const queue = job.photos.filter((p) => p.state === "selected").sort((a, b) => levelOrder(a.level ?? "guest") - levelOrder(b.level ?? "guest") || (a.capturedAt ?? 0) - (b.capturedAt ?? 0));
       job.stages.qc = "running";
-      await this.stage("edit", signal, () => this.edit(queue, lightroom, signal));
+      await this.stage("edit", signal, () => this.edit(queue, signal));
       job.stages.qc = "done";
       await this.stage("deliver", signal, () => this.deliver());
       job.phase = "done";
       job.deliveredAt = Date.now();
       const c = counts(job);
-      log(job, `Delivered ${c.edited} of ${c.raw} photos.`);
+      log(job, c.awaiting ? `${c.awaiting} photo(s) are ready for Lightroom in ${forLightroomDir(job.output)}.` : `Delivered ${c.edited} of ${c.raw} photos.`);
     } catch (err) {
       this.failed(err);
     } finally {
       job.progress.finishedAt = Date.now();
+      this.spend();
       this.busy = false;
-      await saveJob(job);
+      await this.saver.flush();
     }
   }
 
   private async stage(id: StageId, signal: AbortSignal, work: () => Promise<void> | void): Promise<void> {
-    if (signal.aborted) stopped(signal);
+    if (signal.aborted) stopped();
     this.job.stages[id] = "running";
     this.progress(id, 0, 0);
     await work();
     this.job.stages[id] = "done";
-    await saveJob(this.job);
+    await this.saver.flush();
   }
 
-  private cull(): void {
+  /**
+   * Culling. Bursts are found locally (look-alike frames within seconds); the model judges every frame and picks the keeper
+   * of each burst; Rekognition's eyes-open reading on the people who matter confirms "eyes shut". Without a model the
+   * sharpness-and-duplicates rules do the work alone.
+   */
+  private async cull(signal: AbortSignal): Promise<void> {
     const job = this.job;
-    const candidates = job.photos.filter((p) => p.cull && p.state !== "failed" && p.state !== "edited" && !p.restored);
-    const result = cullFromMetrics(candidates.map((p) => p.cull!));
-    const byId = new Map(job.photos.map((p) => [p.id, p]));
+    const candidates = job.photos.filter((p) => p.cull && p.state !== "failed" && p.state !== "edited" && p.state !== "awaiting-export" && !p.restored);
     for (const p of candidates) {
       p.state = "selected";
       p.cutReason = undefined;
+      p.cutNote = undefined;
       p.keptInstead = undefined;
     }
-    for (const r of result.rejected) {
-      const p = byId.get(r.id)!;
+    const byId = new Map(job.photos.map((p) => [p.id, p]));
+    const important = new Set(job.people.filter((person) => person.level === "L1" || person.level === "L2").map((person) => person.id));
+    const eyesShutByFaces = (p: Photo): boolean => {
+      const faces = (p.faces ?? []).filter((f) => f.personId && important.has(f.personId) && f.eyesOpen !== undefined);
+      return faces.length > 0 && faces.every((f) => f.eyesOpen === false && (f.eyesOpenConfidence ?? 0) >= EYES_SHUT_CONFIDENCE);
+    };
+    const cut = (p: Photo, reason: NonNullable<Photo["cutReason"]>, note?: string, keptInstead?: string) => {
       p.state = "cut";
-      p.cutReason = r.reason;
-      if (r.keptInstead) p.keptInstead = r.keptInstead;
+      p.cutReason = reason;
+      if (note) p.cutNote = note;
+      if (keptInstead) p.keptInstead = keptInstead;
+    };
+
+    const groups = groupBursts(candidates.map((p) => p.cull!));
+    const tally = { duplicate: 0, quality: 0, eyes: 0, blurry: 0 };
+    const llm = this.deps.services.llm;
+
+    if (!llm) {
+      const result = cullFromMetrics(candidates.map((p) => p.cull!));
+      for (const r of result.rejected) {
+        cut(byId.get(r.id)!, r.reason, undefined, r.keptInstead);
+        if (r.reason === "blurry") tally.blurry++;
+        else tally.duplicate++;
+      }
+      for (const p of candidates) {
+        if (p.state === "selected" && eyesShutByFaces(p)) {
+          cut(p, "closed-eyes", "Eyes shut on the people who matter");
+          tally.eyes++;
+        }
+      }
+      log(job, `Cull (no model): ${tally.blurry} blurry, ${tally.duplicate} duplicate bursts, ${tally.eyes} with eyes shut.`);
+      return;
     }
-    const known = new Set(job.people.filter((person) => person.level !== "guest").map((person) => person.id));
-    let eyes = 0;
-    for (const p of candidates) {
-      if (p.state !== "selected" || !p.faces?.length) continue;
-      const important = p.faces.filter((f) => f.personId && known.has(f.personId) && f.eyesOpen !== undefined);
-      if (important.length && important.every((f) => f.eyesOpen! < EYES_SHUT)) {
-        p.state = "cut";
-        p.cutReason = "closed-eyes";
-        eyes++;
+
+    // Batches of up to 8 frames, whole bursts kept together; a burst longer than a batch is split into chunks.
+    type Batch = { frames: Photo[]; groups: { id: string; frames: string[] }[] };
+    const batches: Batch[] = [];
+    let current: Batch = { frames: [], groups: [] };
+    let groupNo = 0;
+    for (const group of groups) {
+      for (let i = 0; i < group.length; i += JUDGE_BATCH) {
+        const chunk = group.slice(i, i + JUDGE_BATCH).map((m) => byId.get(m.id)!);
+        if (current.frames.length + chunk.length > JUDGE_BATCH && current.frames.length) {
+          batches.push(current);
+          current = { frames: [], groups: [] };
+        }
+        current.frames.push(...chunk);
+        if (chunk.length > 1) current.groups.push({ id: `g${++groupNo}`, frames: chunk.map((p) => p.id) });
       }
     }
-    const blurry = result.rejected.filter((r) => r.reason === "blurry").length;
-    const dupes = result.rejected.filter((r) => r.reason === "duplicate").length;
-    log(job, `Cull: ${blurry} blurry, ${dupes} duplicate bursts, ${eyes} with eyes shut.`);
+    if (current.frames.length) batches.push(current);
+
+    // Frames judged on an earlier run are not sent again.
+    const pending = batches.filter((b) => b.frames.some((p) => !p.judge));
+    const keepOf = new Map<string, string>();
+    let done = 0;
+    this.progress("cull", 0, pending.length);
+    await parallel(pending, CLOUD_CONCURRENCY, signal, async (batch) => {
+      try {
+        const frames = await Promise.all(batch.frames.map(async (p) => ({ id: p.id, image: await image((await exists(smallFile(job.output, p.id))) ? smallFile(job.output, p.id) : thumbFile(job.output, p.id)) })));
+        const verdict = await judgeFrames(llm, { eventType: job.eventType, frames, groups: batch.groups });
+        for (const f of verdict.frames) {
+          const p = byId.get(f.id);
+          if (p) p.judge = { sharpSubject: f.sharpSubject, eyesOpen: f.eyesOpen, expression: f.expression, composition: f.composition, unusable: f.unusable, ...(f.technicalIssue && { technicalIssue: f.technicalIssue }) };
+        }
+        for (const [g, frame] of verdict.keep) keepOf.set(g, frame);
+      } catch (err) {
+        if (isAbort(err) || fatal(err)) throw err;
+        log(job, `Culling judgement skipped for ${batch.frames.length} frame(s): ${(err as Error).message}`);
+      }
+      this.progress("cull", ++done, pending.length);
+      this.spend();
+      this.saver.touch();
+    });
+
+    /** The keeper of a burst: the model's pick, else the frame it scored highest, else the sharpest by measurement. */
+    const score = (p: Photo): number => (p.judge ? p.judge.eyesOpen * 2 + p.judge.sharpSubject * 2 + p.judge.expression + p.judge.composition * 0.5 : (p.cull?.sharpness ?? 0) / 1000);
+    // Unusable frames go first, so they never stand in for a burst's keeper and their reason stays the informative one.
+    for (const p of candidates) {
+      if (p.judge?.unusable) {
+        cut(p, "quality", p.judge.technicalIssue ?? "Unusable frame");
+        tally.quality++;
+      }
+    }
+    for (const batch of batches) {
+      for (const g of batch.groups) {
+        const members = g.frames.map((id) => byId.get(id)!).filter((p) => p.state === "selected");
+        if (members.length < 2) continue;
+        const keeper = members.find((p) => p.id === keepOf.get(g.id)) ?? [...members].sort((a, b) => score(b) - score(a))[0]!;
+        for (const p of members) {
+          if (p !== keeper) {
+            cut(p, "duplicate", "Burst: another frame of this moment was kept", keeper.id);
+            tally.duplicate++;
+          }
+        }
+      }
+    }
+    for (const p of candidates) {
+      if (p.state !== "selected") continue;
+      const j = p.judge;
+      if (eyesShutByFaces(p) && (j === undefined || j.eyesOpen < 0.4)) {
+        cut(p, "closed-eyes", "Eyes shut on the people who matter");
+        tally.eyes++;
+      } else if (j === undefined && (p.cull?.sharpness ?? 1000) < 40) {
+        cut(p, "blurry", "Very soft frame");
+        tally.blurry++;
+      }
+    }
+    log(job, `Cull: ${tally.duplicate} burst duplicates, ${tally.quality} unusable, ${tally.eyes} with eyes shut${tally.blurry ? `, ${tally.blurry} very soft` : ""}.`);
   }
 
-  private rank(): void {
+  private async rank(signal: AbortSignal): Promise<void> {
     const job = this.job;
     const levelOf = new Map(job.people.map((p) => [p.id, p.level]));
-    const kept = job.photos.filter((p) => p.state === "selected" || p.state === "edited");
-    const sorted = [...kept].sort((a, b) => (a.cull?.sharpness ?? 0) - (b.cull?.sharpness ?? 0));
+    const kept = job.photos.filter((p) => p.state === "selected" || p.state === "edited" || p.state === "awaiting-export");
+    // How strong a frame is: the model's judgement when it gave one, else measured sharpness.
+    const strength = (p: Photo): number => (p.judge ? p.judge.sharpSubject * 2 + p.judge.eyesOpen * 2 + p.judge.expression + p.judge.composition * 0.5 : (p.cull?.sharpness ?? 0) / 1000);
+    const sorted = [...kept].sort((a, b) => strength(a) - strength(b));
     const rankOf = new Map(sorted.map((p, i) => [p.id, sorted.length > 1 ? i / (sorted.length - 1) : 1]));
     let notSelected = 0;
     for (const p of kept) {
@@ -356,40 +531,63 @@ export class Pipeline {
       if (p.state === "selected" && !p.restored && !selectForLevel(p.level, rankOf.get(p.id) ?? 1)) {
         p.state = "cut";
         p.cutReason = "not-selected";
+        p.cutNote = `${p.level === "guest" ? "Guests" : p.level} keep only their stronger frames`;
         notSelected++;
       }
     }
-    const timeline = job.photos.filter((p) => p.state === "selected" || p.state === "edited").filter((p) => p.capturedAt).sort((a, b) => a.capturedAt! - b.capturedAt!);
+    const timeline = job.photos.filter((p) => p.state === "selected" || p.state === "edited" || p.state === "awaiting-export").filter((p) => p.capturedAt).sort((a, b) => a.capturedAt! - b.capturedAt!);
     job.segments = [];
     for (const p of timeline) {
       const last = job.segments.at(-1);
-      if (!last || p.capturedAt! - last.to > SEGMENT_GAP_MS) job.segments.push({ index: job.segments.length, label: `Part ${job.segments.length + 1}`, from: p.capturedAt!, to: p.capturedAt! });
+      if (!last || p.capturedAt! - last.to > SEGMENT_GAP_MS) job.segments.push({ index: job.segments.length, label: "", from: p.capturedAt!, to: p.capturedAt! });
       else last.to = p.capturedAt!;
       p.segment = job.segments.length - 1;
     }
     for (const s of job.segments) s.label = `Part ${s.index + 1} · ${hhmm(s.from)}–${hhmm(s.to)}`;
     log(job, `Rank: ${kept.length - notSelected} frames selected by VIP level (${notSelected} set aside, recoverable); ${job.segments.length} part(s) of the day.`);
+
+    const llm = this.deps.services.llm;
+    if (llm && job.segments.length) {
+      try {
+        const per = Math.max(1, Math.min(3, Math.floor(SEGMENT_SAMPLES / job.segments.length)));
+        const samples = await Promise.all(
+          job.segments.map(async (s) => {
+            const members = timeline.filter((p) => p.segment === s.index);
+            const picks = Array.from({ length: Math.min(per, members.length) }, (_, i) => members[Math.floor(((i + 0.5) * members.length) / Math.min(per, members.length))]!);
+            return { index: s.index, when: `${hhmm(s.from)}–${hhmm(s.to)}`, samples: await Promise.all(picks.map((p) => image(smallFile(job.output, p.id)))) };
+          }),
+        );
+        if (signal.aborted) stopped();
+        const labels = await labelSegments(llm, { eventType: job.eventType, labels: EVENT_PARTS[job.eventType], segments: samples });
+        for (const s of job.segments) {
+          const label = labels.get(s.index);
+          if (label && label !== "Other") s.label = `${label} · ${hhmm(s.from)}–${hhmm(s.to)}`;
+        }
+        this.spend();
+      } catch (err) {
+        if (isAbort(err) || fatal(err)) throw err;
+        log(job, `Parts of the day not labelled: ${(err as Error).message}`);
+      }
+    }
   }
 
-  private async edit(queue: Photo[], lightroom: LightroomClient | undefined, signal: AbortSignal): Promise<void> {
+  private async edit(queue: Photo[], signal: AbortSignal): Promise<void> {
     const job = this.job;
+    if (queue.length === 0) return;
+    if (job.engine === "imagen") return this.editWithImagen(queue, signal);
     const style = job.style!;
     const total = queue.length;
     let done = 0;
     this.progress("edit", 0, total);
-    await fs.mkdir(editedDir(job.output), { recursive: true });
-    log(job, `Editing ${total} photo(s) with ${lightroom ? "Adobe Lightroom" : "the built-in editor"}.`);
-    await parallel(queue, lightroom ? ADOBE_CONCURRENCY : this.deps.pool.size, signal, async (photo) => {
+    log(job, `Editing ${total} photo(s) with ${job.engine === "adobe" ? "Adobe Lightroom (cloud)" : "Lightroom sidecars"}${this.deps.services.llm ? ", settings per frame from the model" : ""}.`);
+    await parallel(queue, job.engine === "adobe" ? ADOBE_CONCURRENCY : CLOUD_CONCURRENCY, signal, async (photo) => {
       photo.state = "editing";
       try {
-        await this.editOne(photo, style, lightroom, signal);
-        photo.state = "edited";
+        await this.settingsFor(photo, style);
+        if (job.engine === "adobe") await this.editWithAdobe(photo, signal);
+        else await this.editWithSidecar(photo);
       } catch (err) {
-        if (isAbort(err)) {
-          photo.state = "selected";
-          throw err;
-        }
-        if (err instanceof VivahError && (err.code === "ADOBE_NOT_SIGNED_IN" || err.code === "ADOBE_AUTH")) {
+        if (isAbort(err) || fatal(err)) {
           photo.state = "selected";
           throw err;
         }
@@ -398,35 +596,201 @@ export class Pipeline {
         log(job, `Failed ${photo.name}: ${photo.error}`);
       }
       this.progress("edit", ++done, total);
-      if (done % SAVE_EVERY === 0) await saveJob(job);
+      this.spend();
+      this.saver.touch();
     });
   }
 
-  private async editOne(photo: Photo, style: StyleProfile, lightroom: LightroomClient | undefined, signal: AbortSignal): Promise<void> {
+  /** The develop settings for one frame: the model's reading of the frame against the references, else the measured steer. */
+  private async settingsFor(photo: Photo, style: StyleProfile): Promise<void> {
+    const llm = this.deps.services.llm;
+    if (photo.recipe && photo.recipeSource === (llm ? "llm" : "stats")) return;
     const job = this.job;
-    const recipe = photo.stats ? recipeFor(photo.stats, style) : { version: "1.0" as const, assetType: "photo" as const, adjustments: style.baseAdjustments };
-    photo.recipe = recipe;
-    const outFile = path.join(editedDir(job.output), `${photo.id}-${path.parse(photo.name).name}.jpg`);
+    if (llm && photo.stats) {
+      const refs = [...job.references].sort((a, b) => distance(a.stats, photo.stats!) - distance(b.stats, photo.stats!)).slice(0, NEAREST_REFERENCES);
+      const references = (await Promise.all(refs.map((r) => image(r.file).catch(() => undefined)))).filter((r): r is ImagePart => r !== undefined);
+      const frame = await image((await exists(smallFile(job.output, photo.id))) ? smallFile(job.output, photo.id) : thumbFile(job.output, photo.id));
+      const adjustments = await proposeFrameSettings(llm, { frame, references, base: style.baseAdjustments, description: style.summary });
+      photo.recipe = { version: "1.0", assetType: "photo", sourceStyleProfileId: style.id, adjustments };
+      photo.recipeSource = "llm";
+      return;
+    }
+    photo.recipe = photo.stats ? recipeFor(photo.stats, style) : { version: "1.0", assetType: "photo", sourceStyleProfileId: style.id, adjustments: style.baseAdjustments };
+    photo.recipeSource = "stats";
+  }
+
+  private async editWithAdobe(photo: Photo, signal: AbortSignal): Promise<void> {
+    const job = this.job;
+    const lightroom = this.deps.services.adobe!.lightroom;
+    const outFile = path.join(editedDir(job.output), `${workingName(photo)}.jpg`);
+    await fs.mkdir(editedDir(job.output), { recursive: true });
+    const { xmp } = recipeToXmp(photo.recipe!);
+    const bytes = await fs.readFile(photo.path);
+    const jpegBytes = await lightroom.editPhoto({ bytes, fileName: path.basename(photo.path), contentType: contentTypeOf(photo.path), xmp, ...(photo.capturedAt && { captureDate: stamp(photo.capturedAt) }), signal }, "fullsize");
+    await fs.writeFile(outFile, jpegBytes);
+    job.costs.adobePhotos++;
+    await this.finishEdited(photo, outFile, "adobe");
+  }
+
+  /** Copies the original beside an XMP with the settings; Lightroom on this computer does the rendering. */
+  private async editWithSidecar(photo: Photo): Promise<void> {
+    const job = this.job;
+    const dir = forLightroomDir(job.output);
+    await fs.mkdir(dir, { recursive: true });
+    const base = workingName(photo);
+    const ext = path.extname(photo.path).toLowerCase();
+    const copy = path.join(dir, `${base}${ext}`);
+    const xmpFile = path.join(dir, `${base}.xmp`);
+    const { xmp } = recipeToXmp(photo.recipe!);
+    // Lightroom reads a sidecar beside a RAW file, but for a JPEG only the packet inside the file itself.
+    if (ext === ".jpg" || ext === ".jpeg") await fs.writeFile(copy, insertXmpPacket(await fs.readFile(photo.path), xmp));
+    else if (!(await exists(copy))) await fs.copyFile(photo.path, copy);
+    await fs.writeFile(xmpFile, xmp);
+    photo.sidecar = { copy, xmp: xmpFile };
+    const preview = previewFile(job.output, photo.id);
+    await this.deps.pool.preview(thumbFile(job.output, photo.id), photo.recipe!, preview).catch(() => undefined);
+    if (await exists(preview)) photo.preview = preview;
+    photo.state = "awaiting-export";
+  }
+
+  /** Imagen edits the whole selection as one project: upload, edit with the profile, export, download. */
+  private async editWithImagen(queue: Photo[], signal: AbortSignal): Promise<void> {
+    const job = this.job;
+    const imagen = this.deps.services.imagen!;
+    const profileKey = Number(job.style!.imagenProfile);
+    this.progress("edit", 0, queue.length);
+    log(job, `Imagen: uploading ${queue.length} photo(s) to a new project.`);
+    for (const p of queue) p.state = "editing";
+    try {
+      const uuid = await imagen.createProject(`VivahLens ${job.id} ${new Date().toISOString().slice(0, 16)}`);
+      job.imagen = { ...job.imagen, projectUuid: uuid, profileKey };
+      const files = queue.map((p) => ({ name: `${workingName(p)}${path.extname(p.path).toLowerCase()}`, path: p.path }));
+      const onProgress = (u: { stage: string; done: number; total: number }) => {
+        this.progress("edit", u.done, u.total || queue.length);
+        if (u.stage === "edit" && u.done === 1) log(job, "Imagen: editing…");
+        if (u.stage === "export" && u.done === 1) log(job, "Imagen: exporting finished JPEGs…");
+      };
+      await imagen.upload(uuid, files, onProgress, signal);
+      const xmps = await imagen.edit(uuid, { profileKey, photographyType: job.eventType === "wedding" ? "WEDDING" : "EVENTS" }, onProgress, signal);
+      await fs.mkdir(forLightroomDir(job.output), { recursive: true });
+      for (const [name, xmp] of xmps) await fs.writeFile(path.join(forLightroomDir(job.output), path.basename(name)), xmp);
+      const exported = await imagen.export(uuid, editedDir(job.output), onProgress, signal);
+      job.costs.imagenPhotos += queue.length;
+      let done = 0;
+      for (const p of queue) {
+        const base = workingName(p);
+        const file = [...exported.entries()].find(([name]) => path.parse(name).name === base)?.[1];
+        const xmpName = [...xmps.keys()].find((name) => path.parse(name).name === base);
+        if (xmpName) {
+          const recipe = parseCrsToRecipe(xmps.get(xmpName)!);
+          if (recipe) {
+            p.recipe = recipe;
+            p.recipeSource = "imagen";
+          }
+        }
+        if (file) await this.finishEdited(p, file, "imagen").catch((err) => ((p.state = "failed"), (p.error = (err as Error).message)));
+        else {
+          p.state = "failed";
+          p.error = "Imagen returned no export for this photo";
+        }
+        this.progress("edit", ++done, queue.length);
+        this.saver.touch();
+      }
+    } catch (err) {
+      for (const p of queue) if (p.state === "editing") p.state = "selected";
+      throw err;
+    }
+  }
+
+  /** A finished JPEG exists: measure it, make its thumbnail, check its quality. */
+  private async finishEdited(photo: Photo, file: string, engine: Job["engine"]): Promise<void> {
+    const job = this.job;
     const after = afterThumbFile(job.output, photo.id);
     const faceBoxes = photo.faces?.filter((f) => f.personId).map((f) => f.box);
-    let finished;
-    if (lightroom) {
-      const bytes = await fs.readFile(photo.path);
-      const { xmp } = recipeToXmp(recipe);
-      const jpeg = await lightroom.editPhoto({ bytes, fileName: path.basename(photo.path), contentType: contentTypeOf(photo.path), xmp, ...(photo.capturedAt && { captureDate: stamp(photo.capturedAt) }), signal }, "fullsize");
-      await fs.writeFile(outFile, jpeg);
-      finished = await this.deps.pool.finish(outFile, after, faceBoxes);
-    } else {
-      finished = await this.deps.pool.render(asset(photo), recipe, outFile, after, faceBoxes);
+    const finished = await this.deps.pool.finish(file, after, faceBoxes);
+    photo.edited = { file, width: finished.width, height: finished.height, engine, thumb: after };
+    photo.preview = undefined;
+    photo.state = "edited";
+    await this.check(photo, finished.stats, finished.faceL);
+  }
+
+  /** Quality check: the model compares the finished frame with the references; without a model, measured distance to the look. */
+  private async check(photo: Photo, stats: ImageStats, faceL?: number): Promise<void> {
+    const job = this.job;
+    const style = job.style!;
+    const llm = this.deps.services.llm;
+    if (llm && photo.edited) {
+      try {
+        const refs = [...job.references].sort((a, b) => distance(a.stats, stats) - distance(b.stats, stats)).slice(0, NEAREST_REFERENCES);
+        const references = (await Promise.all(refs.map((r) => image(r.file).catch(() => undefined)))).filter((r): r is ImagePart => r !== undefined);
+        const verdict = await qualityVerdict(llm, { after: await image(photo.edited.thumb), references });
+        const flags = [...verdict.issues];
+        if (faceL !== undefined && faceL < 28 && !flags.includes("exposure")) flags.push("faces too dark");
+        photo.qc = { ok: !verdict.retouch && verdict.styleMatch >= 55 && flags.length === 0, flags, styleMatch: verdict.styleMatch, ...(verdict.note && { note: verdict.note }) };
+        if (verdict.retouch) {
+          photo.retouch = true;
+          photo.retouchNote = verdict.note ?? flags.join(", ");
+        }
+        this.spend();
+        return;
+      } catch (err) {
+        if (isAbort(err) || fatal(err)) throw err;
+        log(job, `Quality check by the model skipped for ${photo.name}: ${(err as Error).message}`);
+      }
     }
-    photo.edited = { file: outFile, width: finished.width, height: finished.height, engine: lightroom ? "adobe" : "local", thumb: after };
-    photo.qc = qualityCheck(finished.stats, style, finished.faceL);
-    if (!photo.qc.ok) photo.retouch = true;
+    const qc = qualityCheck(stats, style, faceL);
+    photo.qc = qc;
+    if (!qc.ok) photo.retouch = true;
   }
 
   private async deliver(): Promise<void> {
     await writeGallery(this.job);
     log(this.job, `Gallery written to ${path.join(this.job.output, "gallery")}`);
+  }
+
+  /** The photographer has exported from Lightroom: take the JPEGs in `edited` into the job. */
+  async scanEdited(): Promise<{ matched: number; unmatched: string[] }> {
+    const signal = this.begin();
+    const job = this.job;
+    try {
+      const dir = editedDir(job.output);
+      const names = (await fs.readdir(dir).catch(() => [] as string[])).filter((n) => /\.jpe?g$/i.test(n));
+      const waiting = job.photos.filter((p) => p.state === "awaiting-export" || (p.state === "edited" && p.edited?.engine === "sidecar"));
+      const byBase = new Map<string, Photo>();
+      for (const p of waiting) {
+        byBase.set(workingName(p).toLowerCase(), p);
+        byBase.set(path.parse(p.name).name.toLowerCase(), p);
+      }
+      let matched = 0;
+      const unmatched: string[] = [];
+      this.progress("edit", 0, names.length);
+      let done = 0;
+      await parallel(names, this.deps.pool.size, signal, async (name) => {
+        const file = path.join(dir, name);
+        const photo = byBase.get(path.parse(name).name.toLowerCase()) ?? byBase.get(path.parse(name).name.replace(/-\d+$/, "").toLowerCase());
+        if (!photo) unmatched.push(name);
+        else if (photo.edited?.file !== file || (await fs.stat(file)).mtimeMs > (job.deliveredAt ?? 0)) {
+          try {
+            await this.finishEdited(photo, file, "sidecar");
+            matched++;
+          } catch (err) {
+            if (isAbort(err) || fatal(err)) throw err;
+            log(job, `Could not read ${name}: ${(err as Error).message}`);
+          }
+        }
+        this.progress("edit", ++done, names.length);
+      });
+      if (matched) {
+        await writeGallery(job);
+        job.deliveredAt = Date.now();
+      }
+      log(job, `Lightroom export: ${matched} photo(s) taken in${unmatched.length ? `, ${unmatched.length} file(s) not recognised` : ""}.`);
+      return { matched, unmatched };
+    } finally {
+      this.spend();
+      this.busy = false;
+      await this.saver.flush();
+    }
   }
 
   /** Brings cut frames back and edits them. */
@@ -438,30 +802,30 @@ export class Pipeline {
       p.state = "selected";
       p.restored = true;
       p.cutReason = undefined;
+      p.cutNote = undefined;
       p.keptInstead = undefined;
     }
     if (job.phase !== "done") {
-      await saveJob(job);
+      await this.saver.flush();
       return;
     }
     const signal = this.begin();
     try {
       job.phase = "running";
-      const lightroom = job.engine === "adobe" ? await this.deps.lightroom?.() : undefined;
-      await this.edit(photos, lightroom, signal);
+      await this.edit(photos, signal);
       await writeGallery(job);
       job.phase = "done";
     } catch (err) {
       this.failed(err);
     } finally {
       this.busy = false;
-      await saveJob(job);
+      await this.saver.flush();
     }
   }
 
   async approve(ids: readonly string[] | "all", on = true): Promise<void> {
     for (const p of this.job.photos) if (p.state === "edited" && (ids === "all" || ids.includes(p.id))) p.approved = on;
-    await saveJob(this.job);
+    await this.saver.flush();
   }
 
   async flag(ids: readonly string[], on: boolean, note?: string): Promise<void> {
@@ -471,7 +835,14 @@ export class Pipeline {
       if (on && note) p.retouchNote = note;
       if (!on) p.retouchNote = undefined;
     }
-    await saveJob(this.job);
+    await this.saver.flush();
+  }
+
+  /** Frees what the job holds elsewhere: its face collection. */
+  async dispose(): Promise<void> {
+    const { rekognition } = this.deps.services;
+    const collectionId = this.job.faces.collectionId;
+    if (rekognition && collectionId) await rekognition.deleteCollection(collectionId).catch(() => undefined);
   }
 
   private failed(err: unknown, stage?: StageId): void {

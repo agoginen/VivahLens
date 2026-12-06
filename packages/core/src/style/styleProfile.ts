@@ -28,8 +28,10 @@ export const StyleProfileSchema = z.object({
   targets: StyleTargetsSchema.optional(),
   /** How many reference photos it was learned from. */
   references: z.number().int().min(0).optional(),
-  /** Where the look came from: the sliders written into the references by Lightroom, their pixels, or the built-in sample. */
-  source: z.enum(["xmp", "pixels", "sample"]).optional(),
+  /** Where the look came from: Lightroom settings inside the references, a model's reading of them, their pixel statistics, an Imagen profile, or the built-in sample. */
+  source: z.enum(["xmp", "llm", "pixels", "imagen", "sample"]).optional(),
+  /** For an Imagen profile: its key on the Imagen account. */
+  imagenProfile: z.string().optional(),
 });
 export type StyleProfile = z.infer<typeof StyleProfileSchema>;
 

@@ -1,78 +1,72 @@
-/** One face found in a photo, with the vector that identifies whose it is. */
+/** One face found in a photo, as the pipeline keeps it before identities are known. */
 export interface FaceObservation {
-  /** The photo it was found in. */
+  /** The service's id for the face (Rekognition FaceId). */
+  faceId: string;
   photoId: string;
-  /** Face embedding; normalised before use. */
-  embedding: ArrayLike<number>;
   /** Box as fractions of the photo (0–1): left, top, width, height. */
   box: [number, number, number, number];
-  /** How sure the detector was (0–1). */
-  score: number;
-  /** 0 (shut) to 1 (wide open), when the landmarks allowed it. */
-  eyesOpen?: number;
+  /** Detector confidence, 0–100. */
+  confidence: number;
+}
+
+/** "Face a looks like face b", as a face-search service reports it. */
+export interface FaceMatchEdge {
+  a: string;
+  b: string;
+  /** 0–100. */
+  similarity: number;
 }
 
 export interface FaceCluster {
-  /** Indices into the observations given to `clusterFaces`. */
-  members: number[];
-  centroid: Float32Array;
+  /** Face ids, in the order given. */
+  faceIds: string[];
+  /** Photos this person appears in. */
+  photoIds: string[];
 }
 
 export interface ClusterOptions {
-  /** Cosine similarity at or above which a face joins a person (default 0.55; lower merges more). */
+  /** Matches below this similarity are ignored (default 85). */
   threshold?: number;
-  /** Faces narrower than this fraction of the photo's width are too small to identify and are skipped (default 0.03). */
+  /** Faces narrower than this fraction of the photo are too small to identify and are left out (default 0.03). */
   minFaceWidth?: number;
-  /** Detector confidence below which a face is skipped (default 0.6). */
-  minScore?: number;
+  /** Detector confidence below which a face is left out (default 90). */
+  minConfidence?: number;
 }
 
-const normalize = (v: ArrayLike<number>): Float32Array => {
-  const out = new Float32Array(v.length);
-  let norm = 0;
-  for (let i = 0; i < v.length; i++) norm += v[i]! * v[i]!;
-  norm = Math.sqrt(norm) || 1;
-  for (let i = 0; i < v.length; i++) out[i] = v[i]! / norm;
-  return out;
-};
-
-const dot = (a: Float32Array, b: Float32Array): number => {
-  let s = 0;
-  for (let i = 0; i < a.length; i++) s += a[i]! * b[i]!;
-  return s;
-};
-
 /**
- * Groups face observations into people: each face joins the most similar existing person if it is similar enough,
- * otherwise starts a new one, and the person's centroid moves to include it. Simple, one pass, and good enough for an
- * event where the same few people appear hundreds of times. Clusters come back largest first.
+ * Groups faces into people from pairwise matches (union–find): every match at or above the threshold joins two faces into
+ * the same person, so a person photographed from many angles across the day comes together through chains of matches.
+ * People come back most photographed first.
  */
-export function clusterFaces(faces: readonly FaceObservation[], opts: ClusterOptions = {}): FaceCluster[] {
-  const threshold = opts.threshold ?? 0.55;
+export function clusterMatches(faces: readonly FaceObservation[], matches: readonly FaceMatchEdge[], opts: ClusterOptions = {}): FaceCluster[] {
+  const threshold = opts.threshold ?? 85;
   const minWidth = opts.minFaceWidth ?? 0.03;
-  const minScore = opts.minScore ?? 0.6;
-  const clusters: (FaceCluster & { sum: Float32Array })[] = [];
-
-  faces.forEach((face, index) => {
-    if (face.score < minScore || face.box[2] < minWidth) return;
-    const e = normalize(face.embedding);
-    let best: (typeof clusters)[number] | undefined;
-    let bestSim = threshold;
-    for (const c of clusters) {
-      const sim = dot(c.centroid, e);
-      if (sim >= bestSim) {
-        bestSim = sim;
-        best = c;
-      }
+  const minConfidence = opts.minConfidence ?? 90;
+  const usable = faces.filter((f) => f.confidence >= minConfidence && f.box[2] >= minWidth);
+  const index = new Map(usable.map((f, i) => [f.faceId, i]));
+  const parent = usable.map((_, i) => i);
+  const find = (i: number): number => {
+    while (parent[i] !== i) {
+      parent[i] = parent[parent[i]!]!;
+      i = parent[i]!;
     }
-    if (best) {
-      best.members.push(index);
-      for (let i = 0; i < e.length; i++) best.sum[i]! += e[i]!;
-      best.centroid = normalize(best.sum);
-    } else {
-      clusters.push({ members: [index], centroid: e, sum: Float32Array.from(e) });
-    }
+    return i;
+  };
+  for (const m of matches) {
+    if (m.similarity < threshold) continue;
+    const a = index.get(m.a);
+    const b = index.get(m.b);
+    if (a === undefined || b === undefined) continue;
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[Math.max(ra, rb)] = Math.min(ra, rb);
+  }
+  const groups = new Map<number, FaceObservation[]>();
+  usable.forEach((f, i) => {
+    const root = find(i);
+    groups.set(root, [...(groups.get(root) ?? []), f]);
   });
-
-  return clusters.sort((a, b) => b.members.length - a.members.length).map(({ members, centroid }) => ({ members, centroid }));
+  return [...groups.values()]
+    .map((members) => ({ faceIds: members.map((f) => f.faceId), photoIds: [...new Set(members.map((f) => f.photoId))] }))
+    .sort((a, b) => b.photoIds.length - a.photoIds.length || b.faceIds.length - a.faceIds.length);
 }

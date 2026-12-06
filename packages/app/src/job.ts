@@ -1,8 +1,8 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import type { CullMetrics, CullReason, EditRecipe, EventType, ImageStats, QualityCheck, StyleProfile, VipLevel } from "@vivahlens/core";
+import type { CullMetrics, CullReason, EditRecipe, EventType, ImageStats, StyleProfile, VipLevel } from "@vivahlens/core";
 
-export const JOB_VERSION = 1;
+export const JOB_VERSION = 2;
 
 /** The stages of a run, in order. */
 export const STAGES = ["ingest", "cull", "rank", "edit", "qc", "deliver"] as const;
@@ -16,18 +16,43 @@ export type Phase =
   | "scanned"
   /** Culling, editing and delivering. */
   | "running"
-  /** Delivered. */
+  /** Delivered (or, with the sidecar engine, waiting for Lightroom to export). */
   | "done"
   | "failed";
 
-export type PhotoState = "pending" | "cut" | "selected" | "editing" | "edited" | "failed";
+export type PhotoState = "pending" | "cut" | "selected" | "editing" | "awaiting-export" | "edited" | "failed";
+
+/** Who finishes the photos: Imagen's cloud edit + export, Adobe's Lightroom cloud API, or Lightroom on this computer through XMP sidecars. */
+export type Engine = "imagen" | "adobe" | "sidecar";
+export const ENGINES: readonly Engine[] = ["imagen", "adobe", "sidecar"];
 
 export interface PhotoFace {
+  /** The face service's id, while the job's collection exists. */
+  faceId?: string;
   personId?: string;
   /** Fractions of the photo: left, top, width, height. */
   box: [number, number, number, number];
-  score: number;
-  eyesOpen?: number;
+  /** Detector confidence, 0–100. */
+  confidence: number;
+  /** Eyes open, with how sure the service was (0–100). */
+  eyesOpen?: boolean;
+  eyesOpenConfidence?: number;
+  /** 0–100 as Rekognition reports them. */
+  sharpness?: number;
+  brightness?: number;
+  smile?: boolean;
+  /** Degrees; large values mean the face is turned away. */
+  yaw?: number;
+}
+
+/** What the model said about a frame when culling. */
+export interface Judgement {
+  sharpSubject: number;
+  eyesOpen: number;
+  expression: number;
+  composition: number;
+  technicalIssue?: string;
+  unusable: boolean;
 }
 
 export interface Photo {
@@ -44,15 +69,24 @@ export interface Photo {
   cull?: CullMetrics;
   stats?: ImageStats;
   faces?: PhotoFace[];
+  judge?: Judgement;
   level?: VipLevel;
   segment?: number;
   state: PhotoState;
   cutReason?: CullReason;
+  /** A few words on why it was cut, for the page. */
+  cutNote?: string;
   /** For a duplicate, the frame that was kept instead. */
   keptInstead?: string;
   recipe?: EditRecipe;
+  /** Where the recipe came from. */
+  recipeSource?: "llm" | "stats" | "imagen";
+  /** With the sidecar engine: a local rendering of the proposed settings, until Lightroom's own export arrives. */
+  preview?: string;
+  /** With the sidecar engine: the copy of the original that carries the XMP. */
+  sidecar?: { copy: string; xmp: string };
   edited?: { file: string; width: number; height: number; engine: Engine; thumb: string };
-  qc?: QualityCheck;
+  qc?: { ok: boolean; flags: string[]; styleMatch: number; note?: string };
   approved?: boolean;
   retouch?: boolean;
   retouchNote?: string;
@@ -78,15 +112,29 @@ export interface Segment {
   to: number;
 }
 
-export type Engine = "adobe" | "local";
-
 export interface Progress {
-  stage: StageId | "scan" | "faces" | "idle";
+  stage: StageId | "scan" | "faces" | "style" | "idle";
   done: number;
   total: number;
   startedAt?: number;
   finishedAt?: number;
   log: string[];
+}
+
+/** What the job has spent on services so far (counts; the page turns them into money). */
+export interface Costs {
+  rekognitionCalls: number;
+  llmCalls: number;
+  llmInputTokens: number;
+  llmOutputTokens: number;
+  imagenPhotos: number;
+  adobePhotos: number;
+}
+
+export interface Reference {
+  /** 512 px thumbnail under the job folder. */
+  file: string;
+  stats: ImageStats;
 }
 
 export interface Job {
@@ -104,24 +152,35 @@ export interface Job {
   people: Person[];
   segments: Segment[];
   style?: StyleProfile;
+  /** The reference photos the style was learned from, for per-frame comparisons. */
+  references: Reference[];
   stages: Record<StageId, StageState>;
   progress: Progress;
-  faces: { available: boolean; reason?: string; backend?: string; detected: number };
+  faces: { available: boolean; reason?: string; detected: number; collectionId?: string };
+  imagen?: { projectUuid?: string; profileKey?: number; profileName?: string };
+  costs: Costs;
   failure?: string;
   deliveredAt?: number;
   /** Delivery archives, once made. */
   zip?: string[];
 }
 
-const LOG_LINES = 60;
+const LOG_LINES = 80;
 
 export const jobDir = (output: string): string => path.join(output, ".vivahlens");
 export const jobFile = (output: string): string => path.join(jobDir(output), "job.json");
 export const thumbFile = (output: string, id: string): string => path.join(jobDir(output), "thumbs", `${id}.jpg`);
+export const smallFile = (output: string, id: string): string => path.join(jobDir(output), "small", `${id}.jpg`);
 export const afterThumbFile = (output: string, id: string): string => path.join(jobDir(output), "after", `${id}.jpg`);
+export const previewFile = (output: string, id: string): string => path.join(jobDir(output), "preview", `${id}.jpg`);
 export const faceFile = (output: string, personId: string): string => path.join(jobDir(output), "faces", `${personId}.jpg`);
+export const referenceFile = (output: string, index: number): string => path.join(jobDir(output), "refs", `ref${String(index + 1).padStart(3, "0")}.jpg`);
 export const editedDir = (output: string): string => path.join(output, "edited");
+export const forLightroomDir = (output: string): string => path.join(output, "for-lightroom");
 export const galleryDir = (output: string): string => path.join(output, "gallery");
+
+/** The file name a selected original gets in `for-lightroom` and in an Imagen project: unique across cameras, still recognisable. */
+export const workingName = (photo: Pick<Photo, "id" | "name">): string => `${photo.id}-${path.parse(photo.name).name}`;
 
 export function newJob(opts: { eventType: EventType; input: string; output: string; engine: Engine }): Job {
   return {
@@ -136,15 +195,49 @@ export function newJob(opts: { eventType: EventType; input: string; output: stri
     photos: [],
     people: [],
     segments: [],
+    references: [],
     stages: { ingest: "pending", cull: "pending", rank: "pending", edit: "pending", qc: "pending", deliver: "pending" },
     progress: { stage: "scan", done: 0, total: 0, log: [] },
     faces: { available: false, detected: 0 },
+    costs: { rekognitionCalls: 0, llmCalls: 0, llmInputTokens: 0, llmOutputTokens: 0, imagenPhotos: 0, adobePhotos: 0 },
   };
 }
 
 export function log(job: Job, line: string): void {
   job.progress.log.push(`${new Date().toLocaleTimeString()}  ${line}`);
   if (job.progress.log.length > LOG_LINES) job.progress.log.shift();
+}
+
+/** Writes a job to disk at most every couple of seconds, so a 2,000-photo scan does not rewrite a large file per photo. */
+export class JobSaver {
+  private timer: NodeJS.Timeout | undefined;
+  private writing: Promise<void> = Promise.resolve();
+  private dirty = false;
+
+  constructor(
+    private readonly job: Job,
+    private readonly intervalMs = 2000,
+  ) {}
+
+  /** Marks the job changed; it is written soon. */
+  touch(): void {
+    this.dirty = true;
+    if (this.timer) return;
+    this.timer = setTimeout(() => void this.flush(), this.intervalMs);
+    this.timer.unref?.();
+  }
+
+  /** Writes now, waiting for any write in progress. */
+  async flush(): Promise<void> {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    if (!this.dirty) return this.writing;
+    this.dirty = false;
+    this.writing = this.writing.then(() => saveJob(this.job)).catch(() => undefined);
+    return this.writing;
+  }
 }
 
 export async function saveJob(job: Job): Promise<void> {
@@ -157,27 +250,36 @@ export async function saveJob(job: Job): Promise<void> {
 
 export async function loadJob(output: string): Promise<Job | undefined> {
   try {
-    const parsed = JSON.parse(await fs.readFile(jobFile(output), "utf8")) as Job;
-    if (parsed.version !== JOB_VERSION || !Array.isArray(parsed.photos)) return undefined;
+    const parsed = JSON.parse(await fs.readFile(jobFile(output), "utf8")) as Omit<Job, "engine"> & { engine: string };
+    if (!Array.isArray(parsed.photos)) return undefined;
+    if (parsed.version !== JOB_VERSION) {
+      // Jobs from the first version: the built-in editor is gone, and the new fields have defaults.
+      if ((parsed.version as number) !== 1) return undefined;
+      parsed.version = JOB_VERSION;
+      parsed.references ??= [];
+      parsed.costs ??= { rekognitionCalls: 0, llmCalls: 0, llmInputTokens: 0, llmOutputTokens: 0, imagenPhotos: 0, adobePhotos: 0 };
+    }
+    if (!(ENGINES as readonly string[]).includes(parsed.engine)) parsed.engine = "sidecar";
     // A job saved mid-run comes back as stopped: what it finished is kept, the rest can be started again.
     if (parsed.phase === "scanning") parsed.phase = parsed.photos.length ? "scanned" : "failed";
     if (parsed.phase === "running") {
       parsed.phase = "scanned";
-      for (const p of parsed.photos) if (p.state === "editing") p.state = "selected";
       for (const s of STAGES) if (parsed.stages[s] === "running") parsed.stages[s] = "pending";
     }
+    for (const p of parsed.photos) if (p.state === "editing") p.state = "selected";
     parsed.output = output;
-    return parsed;
+    return parsed as Job;
   } catch {
     return undefined;
   }
 }
 
-/** Counts the page shows: raw files, cut automatically, edited and delivering, and by VIP level. */
+/** Counts the page shows. */
 export function counts(job: Job) {
   const byLevel: Record<VipLevel, number> = { L1: 0, L2: 0, L3: 0, guest: 0 };
   let cut = 0;
   let edited = 0;
+  let awaiting = 0;
   let selected = 0;
   let failed = 0;
   let flagged = 0;
@@ -189,8 +291,9 @@ export function counts(job: Job) {
       byLevel[p.level ?? "guest"]++;
       if (p.retouch) flagged++;
       if (p.approved) approved++;
-    } else if (p.state === "failed") failed++;
-    if (p.state === "selected" || p.state === "editing" || p.state === "edited") selected++;
+    } else if (p.state === "awaiting-export") awaiting++;
+    else if (p.state === "failed") failed++;
+    if (p.state === "selected" || p.state === "editing" || p.state === "awaiting-export" || p.state === "edited") selected++;
   }
-  return { raw: job.photos.length, cut, edited, selected, failed, flagged, approved, byLevel };
+  return { raw: job.photos.length, cut, edited, awaiting, selected, failed, flagged, approved, byLevel };
 }

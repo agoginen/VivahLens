@@ -21,7 +21,8 @@ async function main(argv: string[]): Promise<void> {
   const port = args.has("port") ? Number(args.get("port")) : undefined;
   const server = await startServer({ ...(port && { port }), ...(args.get("resume") && { resume: args.get("resume") }) });
   console.log(`VivahLens is running at ${server.url}`);
-  if (!process.env.ADOBE_CLIENT_ID) console.log("Adobe is not configured: add ADOBE_CLIENT_ID to .env to develop with Lightroom. The built-in editor works without it.");
+  const on = ["AWS_ACCESS_KEY_ID", "GEMINI_API_KEY", "IMAGEN_API_KEY", "ADOBE_CLIENT_ID"].filter((k) => process.env[k]).map((k) => k.replace(/_.*/, ""));
+  console.log(`Services configured: ${on.length ? on.join(", ") : "none"} (see .env.example; the page header shows what each one is doing).`);
   if (open) {
     const outcome = await openInBrowser(server.url);
     if (!outcome.opened) console.log(`Open the address above in your browser (${outcome.reason}).`);

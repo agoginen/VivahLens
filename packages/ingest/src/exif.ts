@@ -90,29 +90,87 @@ class Tiff {
   }
 }
 
+type Entries = Map<number, { type: number; count: number; valueAt: number }>;
+
+/** The camera fields of IFD0. */
+function readIfd0(t: Tiff, e0: Entries, info: ExifInfo): void {
+  info.make = t.text(e0.get(0x010f));
+  info.model = t.text(e0.get(0x0110));
+  const orientation = t.number(e0.get(0x0112));
+  if (orientation !== undefined && orientation >= 1 && orientation <= 8) info.orientation = orientation;
+}
+
+/** The exposure and capture-time fields of the Exif IFD. */
+function readExifIfd(t: Tiff, ex: Entries, info: ExifInfo): void {
+  info.exposureTime = t.number(ex.get(0x829a));
+  info.fNumber = t.number(ex.get(0x829d));
+  info.iso = t.number(ex.get(0x8827));
+  info.focalLengthMm = t.number(ex.get(0x920a));
+  info.lensModel = t.text(ex.get(0xa434));
+  const taken = t.text(ex.get(0x9003));
+  const m = taken && /^(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})/.exec(taken);
+  if (m) info.capturedAt = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}`;
+}
+
+const defined = (info: ExifInfo): ExifInfo => Object.fromEntries(Object.entries(info).filter(([, v]) => v !== undefined)) as ExifInfo;
+
 function fromTiff(t: Tiff): ExifInfo {
   const info: ExifInfo = {};
   const ifd0 = t.firstIfd();
   if (ifd0 === undefined) return info;
   const e0 = t.entries(ifd0);
-  info.make = t.text(e0.get(0x010f));
-  info.model = t.text(e0.get(0x0110));
-  const orientation = t.number(e0.get(0x0112));
-  if (orientation !== undefined && orientation >= 1 && orientation <= 8) info.orientation = orientation;
-
+  readIfd0(t, e0, info);
   const exifPtr = t.number(e0.get(0x8769));
-  if (exifPtr !== undefined) {
-    const ex = t.entries(t.abs(exifPtr));
-    info.exposureTime = t.number(ex.get(0x829a));
-    info.fNumber = t.number(ex.get(0x829d));
-    info.iso = t.number(ex.get(0x8827));
-    info.focalLengthMm = t.number(ex.get(0x920a));
-    info.lensModel = t.text(ex.get(0xa434));
-    const taken = t.text(ex.get(0x9003));
-    const m = taken && /^(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})/.exec(taken);
-    if (m) info.capturedAt = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}`;
+  if (exifPtr !== undefined) readExifIfd(t, t.entries(t.abs(exifPtr)), info);
+  return defined(info);
+}
+
+const u32be = (b: Uint8Array, o: number): number => ((b[o]! << 24) >>> 0) + (b[o + 1]! << 16) + (b[o + 2]! << 8) + b[o + 3]!;
+const ascii = (b: Uint8Array, o: number, n: number): string => String.fromCharCode(...b.subarray(o, o + n));
+
+/** The boxes of an ISO base media file (the container Canon's CR3 uses) between `start` and `end`. */
+function* boxes(b: Uint8Array, start: number, end: number): Generator<{ type: string; body: number; end: number }> {
+  let i = start;
+  while (i + 8 <= end) {
+    let size = u32be(b, i);
+    const type = ascii(b, i + 4, 4);
+    let header = 8;
+    if (size === 1) {
+      if (i + 16 > end) return;
+      size = u32be(b, i + 8) * 2 ** 32 + u32be(b, i + 12);
+      header = 16;
+    } else if (size === 0) size = end - i;
+    if (size < header) return;
+    yield { type, body: i + header, end: Math.min(end, i + size) };
+    i += size;
   }
-  return Object.fromEntries(Object.entries(info).filter(([, v]) => v !== undefined)) as ExifInfo;
+}
+
+const CANON_UUID = [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48];
+const isCr3 = (b: Uint8Array): boolean => b.length > 12 && ascii(b, 4, 4) === "ftyp" && ascii(b, 8, 4) === "crx ";
+
+/**
+ * EXIF from a Canon CR3: inside `moov`, Canon's `uuid` box holds `CMT1` (a TIFF whose first IFD is IFD0) and `CMT2`
+ * (a TIFF whose first IFD is the Exif IFD itself).
+ */
+function fromCr3(file: Uint8Array): ExifInfo {
+  const info: ExifInfo = {};
+  for (const top of boxes(file, 0, file.length)) {
+    if (top.type !== "moov") continue;
+    for (const box of boxes(file, top.body, top.end)) {
+      if (box.type !== "uuid" || !CANON_UUID.every((v, k) => file[box.body + k] === v)) continue;
+      for (const cmt of boxes(file, box.body + 16, box.end)) {
+        if (cmt.type !== "CMT1" && cmt.type !== "CMT2") continue;
+        const t = Tiff.open(file, cmt.body, cmt.end);
+        const ifd = t?.firstIfd();
+        if (!t || ifd === undefined) continue;
+        if (cmt.type === "CMT1") readIfd0(t, t.entries(ifd), info);
+        else readExifIfd(t, t.entries(ifd), info);
+      }
+    }
+    break;
+  }
+  return defined(info);
 }
 
 /** EXIF from a JPEG's APP1 segment. */
@@ -139,10 +197,14 @@ function fromJpeg(jpeg: Uint8Array): ExifInfo {
 export function readExif(file: Uint8Array, embeddedPreview?: Uint8Array): ExifInfo {
   try {
     const isJpeg = file[0] === 0xff && file[1] === 0xd8;
-    const direct = isJpeg ? fromJpeg(file) : (() => {
-      const t = Tiff.open(file, 0);
-      return t ? fromTiff(t) : {};
-    })();
+    const direct = isJpeg
+      ? fromJpeg(file)
+      : isCr3(file)
+        ? fromCr3(file)
+        : (() => {
+            const t = Tiff.open(file, 0);
+            return t ? fromTiff(t) : {};
+          })();
     if (direct.capturedAt || !embeddedPreview) return direct;
     return { ...fromJpeg(embeddedPreview), ...direct };
   } catch {

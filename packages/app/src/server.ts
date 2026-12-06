@@ -4,16 +4,15 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { z } from "zod";
-import { AdobeAuth, LightroomClient } from "@vivahlens/adobe";
 import { StyleProfileSchema, VivahError, VIP_LEVELS } from "@vivahlens/core";
-import { faceAvailability } from "@vivahlens/faces";
 import { writeZip } from "@vivahlens/delivery";
 import { BrowseError, checkFolder, createFolder, listFolder, places, startFolder, type BrowseCode } from "./browse.js";
-import { counts, faceFile, loadJob, newJob, thumbFile, type Job, type Photo } from "./job.js";
+import { counts, ENGINES, faceFile, forLightroomDir, loadJob, newJob, thumbFile, type Job, type Photo } from "./job.js";
 import { Pipeline } from "./pipeline.js";
+import { buildServices, configureProxy, estimateRun, ServiceMonitor, type Services } from "./services.js";
 import { Studio, studioDir } from "./studio.js";
 import { page } from "./ui.js";
-import { FaceWorker, WorkerPool } from "./workers/pool.js";
+import { WorkerPool } from "./workers/pool.js";
 
 export interface ServerOptions {
   /** Fixed port, so the Adobe redirect URI stays the same between runs (default 8787). */
@@ -22,6 +21,10 @@ export interface ServerOptions {
   studioDir?: string;
   /** Opens this job's output folder on start. */
   resume?: string;
+  /** Replaces the services built from the environment (tests). */
+  services?: Services;
+  /** Skip the live service checks at start (tests). */
+  skipChecks?: boolean;
 }
 
 export interface RunningServer {
@@ -40,8 +43,9 @@ const Style = z.discriminatedUnion("mode", [
   z.object({ mode: z.literal("sample") }),
   z.object({ mode: z.literal("saved"), id: z.string().min(1).max(60) }),
   z.object({ mode: z.literal("profile"), profile: StyleProfileSchema }),
+  z.object({ mode: z.literal("imagen"), key: z.number().int() }),
 ]);
-const EngineBody = z.object({ engine: z.enum(["adobe", "local"]) }).strict();
+const EngineBody = z.object({ engine: z.enum(ENGINES as [string, ...string[]]) }).strict();
 const Approve = z.object({ ids: z.union([Ids, z.literal("all")]), on: z.boolean().default(true) }).strict();
 const Retouch = z.object({ ids: Ids, on: z.boolean(), note: z.string().max(500).optional() }).strict();
 const Restore = z.object({ ids: Ids }).strict();
@@ -68,6 +72,7 @@ const photoView = (p: Photo) => ({
   level: p.level,
   segment: p.segment,
   cutReason: p.cutReason,
+  cutNote: p.cutNote,
   keptInstead: p.keptInstead,
   capturedAt: p.capturedAt,
   camera: p.camera,
@@ -75,8 +80,13 @@ const photoView = (p: Photo) => ({
   height: p.height,
   faces: p.faces?.length ?? 0,
   people: [...new Set((p.faces ?? []).flatMap((f) => (f.personId ? [f.personId] : [])))],
+  eyesShut: (p.faces ?? []).some((f) => f.personId && f.eyesOpen === false && (f.eyesOpenConfidence ?? 0) >= 90),
+  judge: p.judge,
   engine: p.edited?.engine,
   after: p.edited !== undefined,
+  preview: p.preview !== undefined,
+  sidecar: p.sidecar?.copy,
+  recipeSource: p.recipeSource,
   qc: p.qc,
   approved: p.approved === true,
   retouch: p.retouch === true,
@@ -96,15 +106,20 @@ const jobView = (job: Job) => ({
   engine: job.engine,
   people: job.people,
   segments: job.segments,
-  style: job.style && { id: job.style.id, name: job.style.name, summary: job.style.summary, source: job.style.source, references: job.style.references },
+  style: job.style && { id: job.style.id, name: job.style.name, summary: job.style.summary, source: job.style.source, references: job.style.references, imagenProfile: job.style.imagenProfile },
+  referenceCount: job.references.length,
   stages: job.stages,
   progress: job.progress,
   faces: job.faces,
+  imagen: job.imagen,
+  costs: job.costs,
   failure: job.failure,
   deliveredAt: job.deliveredAt,
   zip: job.zip,
   counts: counts(job),
   galleryFile: path.join(job.output, "gallery", "index.html"),
+  forLightroomDir: forLightroomDir(job.output),
+  editedDir: path.join(job.output, "edited"),
 });
 
 /** Reads KEY=VALUE lines from `.env` in the working folder into the environment, for keys not already set. */
@@ -138,33 +153,28 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
   const token = randomBytes(24).toString("base64url");
   const studio = new Studio(opts.studioDir ?? studioDir(env));
   const pool = new WorkerPool();
-  const faces = new FaceWorker();
+  if (!opts.services) configureProxy(env);
   // Set once the server is listening: the Adobe redirect URI carries the port.
   let port = wantedPort;
-  let auth: AdobeAuth | undefined;
-  let lightroom: LightroomClient | undefined;
+  let services: Services = opts.services ?? {};
+  let monitor = new ServiceMonitor(services);
   let pipeline: Pipeline | undefined;
 
-  const deps = {
-    pool,
-    faces,
-    lightroom: async () => (auth && (await auth.status()).signedIn ? lightroom : undefined),
+  const deps = () => ({ pool, services });
+
+  const state = async () => {
+    const job = pipeline?.job;
+    const c = job ? counts(job) : undefined;
+    return {
+      job: job ? jobView(job) : null,
+      busy: pipeline?.running ?? false,
+      services: await monitor.snapshot(),
+      estimate: job && c ? estimateRun({ raw: c.raw, selected: job.phase === "done" || c.selected ? c.selected || Math.round(c.raw * 0.4) : Math.round(c.raw * 0.4), engine: job.engine, services, scanned: job.stages.ingest === "done" }) : undefined,
+      styles: await studio.styles(),
+      settings: await studio.settings(),
+      sampleStyle: true,
+    };
   };
-
-  if (opts.resume) {
-    const job = await loadJob(opts.resume);
-    if (job) pipeline = new Pipeline(job, deps);
-  }
-
-  const state = async () => ({
-    job: pipeline ? jobView(pipeline.job) : null,
-    busy: pipeline?.running ?? false,
-    adobe: auth ? await auth.status() : { configured: false, signedIn: false },
-    faces: faceAvailability(),
-    styles: await studio.styles(),
-    settings: await studio.settings(),
-    sampleStyle: true,
-  });
 
   const need = (): Pipeline => {
     if (!pipeline) throw new VivahError("EXPORT_FAILED", "No job is open. Choose a dump folder first.");
@@ -190,6 +200,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
 
     // Adobe's redirect cannot carry the page token; the state value started on this server is what ties it to a sign-in.
     if (method === "GET" && url.pathname === "/adobe/callback") {
+      const auth = services.adobe?.auth;
       if (!auth) return send(res, 404, { error: "Adobe is not configured" });
       const code = url.searchParams.get("code");
       const state = url.searchParams.get("state");
@@ -210,8 +221,13 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
     if (method === "GET" && url.pathname === "/") return html(res, 200, page(token), true);
     if (method === "GET" && url.pathname === "/api/state") return send(res, 200, await state());
     if (method === "GET" && url.pathname === "/api/photos") return send(res, 200, { photos: pipeline ? pipeline.job.photos.map(photoView) : [] });
+    if (method === "GET" && url.pathname === "/api/imagen/profiles") {
+      if (!services.imagen) return send(res, 400, { error: "Imagen is not configured. Set IMAGEN_API_KEY in .env and restart." });
+      return send(res, 200, { profiles: await services.imagen.profiles() });
+    }
 
     if (method === "GET" && url.pathname === "/adobe/signin") {
+      const auth = services.adobe?.auth;
       if (!auth) return send(res, 400, { error: "Adobe is not configured. Put ADOBE_CLIENT_ID in .env and restart." });
       res.writeHead(302, { location: auth.beginSignIn().url, "cache-control": "no-store" });
       res.end();
@@ -234,7 +250,10 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
     }
 
     if (method === "GET" && url.pathname.startsWith("/api/thumb/")) return image(res, pipeline && thumbFile(pipeline.job.output, idOf(url.pathname, "/api/thumb/")));
-    if (method === "GET" && url.pathname.startsWith("/api/after/")) return image(res, pipeline?.job.photos.find((p) => p.id === idOf(url.pathname, "/api/after/"))?.edited?.thumb);
+    if (method === "GET" && url.pathname.startsWith("/api/after/")) {
+      const photo = pipeline?.job.photos.find((p) => p.id === idOf(url.pathname, "/api/after/"));
+      return image(res, photo?.edited?.thumb ?? photo?.preview);
+    }
     if (method === "GET" && url.pathname.startsWith("/api/face/")) return image(res, pipeline && faceFile(pipeline.job.output, idOf(url.pathname, "/api/face/")));
     if (method === "GET" && url.pathname.startsWith("/api/file/")) {
       const photo = pipeline?.job.photos.find((p) => p.id === idOf(url.pathname, "/api/file/"));
@@ -256,8 +275,8 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
         const input = await checkFolder(b.input);
         const output = b.output ? path.resolve(b.output) : defaultOutput(input);
         await fs.mkdir(output, { recursive: true });
-        const signedIn = auth ? (await auth.status()).signedIn : false;
-        pipeline = new Pipeline(newJob({ eventType: b.eventType, input, output, engine: signedIn ? "adobe" : "local" }), deps);
+        await pipeline?.dispose();
+        pipeline = new Pipeline(newJob({ eventType: b.eventType, input, output, engine: "sidecar" }), deps());
         await studio.remember({ lastInput: input, lastOutput: output });
         void pipeline.scan();
         return send(res, 202, await state());
@@ -267,7 +286,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
         if (pipeline?.running) throw new Busy("Stop the running job first.");
         const job = await loadJob(b.output);
         if (!job) return send(res, 404, { error: "No VivahLens job was found in that folder." });
-        pipeline = new Pipeline(job, deps);
+        pipeline = new Pipeline(job, deps());
         return send(res, 200, await state());
       }
       case "/api/people": {
@@ -285,7 +304,12 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
           p.useStyle(saved);
           await studio.remember({ lastStyleId: saved.id });
         } else if (b.mode === "profile") p.useStyle(b.profile);
-        else {
+        else if (b.mode === "imagen") {
+          if (!services.imagen) return send(res, 400, { error: "Imagen is not configured. Set IMAGEN_API_KEY in .env and restart." });
+          const profile = (await services.imagen.profiles()).find((x) => x.key === b.key);
+          if (!profile) return send(res, 404, { error: "That Imagen profile was not found on the account." });
+          p.useImagenProfile(profile);
+        } else {
           const folder = await checkFolder(b.folder);
           const learned = await p.learnFromFolder(folder, b.name);
           await studio.remember({ lastReferences: folder });
@@ -299,7 +323,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
       }
       case "/api/engine": {
         const b = parse(EngineBody, body);
-        idle().job.engine = b.engine;
+        idle().job.engine = b.engine as Job["engine"];
         return send(res, 200, await state());
       }
       case "/api/run": {
@@ -308,11 +332,16 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
         void p.run();
         return send(res, 202, await state());
       }
+      case "/api/scan-edited": {
+        const result = await idle().scanEdited();
+        return send(res, 200, { ...result, state: await state() });
+      }
       case "/api/cancel":
         pipeline?.cancel();
         return send(res, 200, await state());
       case "/api/reset":
         if (pipeline?.running) throw new Busy("Stop the running job first.");
+        await pipeline?.dispose();
         pipeline = undefined;
         return send(res, 200, await state());
       case "/api/approve": {
@@ -337,10 +366,14 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
         if (files.length === 0) return send(res, 400, { error: "Nothing has been edited yet." });
         const result = await writeZip({ files, outBase: path.join(p.job.output, "VivahLens-delivery") });
         p.job.zip = result.archives;
+        await p.saver.flush();
         return send(res, 200, { archives: result.archives, entries: result.entries });
       }
+      case "/api/services/check":
+        await monitor.check();
+        return send(res, 200, await state());
       case "/api/adobe/signout":
-        await auth?.signOut();
+        await services.adobe?.auth.signOut();
         return send(res, 200, await state());
       default:
         return send(res, 404, { error: "not found" });
@@ -362,15 +395,23 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
     server.listen(wantedPort, "127.0.0.1", () => resolve());
   });
   port = (server.address() as AddressInfo).port;
-  auth = AdobeAuth.fromEnv(env, { redirectUri: `http://localhost:${port}/adobe/callback`, tokenFile: studio.tokenFile });
-  lightroom = auth ? new LightroomClient({ auth }) : undefined;
+  if (!opts.services) {
+    services = buildServices(env, { redirectUri: `http://localhost:${port}/adobe/callback`, tokenFile: studio.tokenFile });
+    monitor = new ServiceMonitor(services);
+  }
+  if (!opts.skipChecks) void monitor.check();
+  if (opts.resume) {
+    const job = await loadJob(opts.resume);
+    if (job) pipeline = new Pipeline(job, deps());
+  }
   return {
     url: `http://127.0.0.1:${port}/?t=${token}`,
     port,
     close: async () => {
       pipeline?.cancel();
       await new Promise<void>((resolve) => (server.closeAllConnections(), server.close(() => resolve())));
-      await Promise.all([pool.close(), faces.close()]);
+      await pipeline?.saver.flush();
+      await pool.close();
     },
   };
 }

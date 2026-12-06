@@ -17,19 +17,32 @@ const LEVELS = [
   ["guest", "Guest", "Kept only when the frame is strong."],
 ];
 const STAGES = [
-  ["ingest", "Ingest", "Merge every camera, time-sync, read metadata"],
-  ["cull", "Cull", "Blur, closed eyes, duplicate bursts"],
+  ["ingest", "Ingest", "Merge every camera, time-sync, read metadata, find faces"],
+  ["cull", "Cull", "Bursts, blur, eyes shut, unusable frames"],
   ["rank", "Rank by VIP level", "Who matters decides what is kept"],
   ["edit", "Edit to your style", "Every frame finished to the look you taught"],
   ["qc", "Quality check", "Skin, exposure, style match"],
   ["deliver", "Deliver", "Full-res export and client gallery"],
 ];
-const CUT_REASONS = { blurry: "Blurry", duplicate: "Duplicate burst", "closed-eyes": "Eyes shut", "not-selected": "Not selected for this VIP level" };
+const CUT_REASONS = { blurry: "Blurry", duplicate: "Duplicate burst", "closed-eyes": "Eyes shut", "not-selected": "Not selected for this VIP level", quality: "Unusable" };
+const SERVICES = [
+  ["aws", "Faces", "Amazon Rekognition: faces, eyes, who-is-who (thumbnails only)"],
+  ["llm", "Judgement", "Gemini: culling, parts of the day, develop settings, quality check (thumbnails only)"],
+  ["imagen", "Imagen", "Imagen AI: edit with your Imagen profile (selected originals are uploaded)"],
+  ["adobe", "Adobe", "Adobe Lightroom cloud: develop and export (selected originals are uploaded)"],
+];
+const ENGINE_TEXT = {
+  imagen: "Imagen uploads the selected originals, edits them with your Imagen profile and exports full-size JPEGs.",
+  adobe: "Each selected original is uploaded to your Lightroom catalog, developed with the settings and exported at full size.",
+  sidecar: "Nothing is uploaded. The selected originals are copied into for-lightroom with an .xmp beside each; you open that folder in Lightroom Classic and export to edited.",
+};
 
 /** @type {any} */
-let state = { job: null, busy: false, adobe: { configured: false, signedIn: false }, faces: { ok: false }, styles: [], settings: {} };
+let state = { job: null, busy: false, services: {}, styles: [], settings: {} };
 /** @type {any[]} */
 let photos = [];
+/** @type {any[] | undefined} */
+let imagenProfiles;
 let step = 1;
 let stepChosen = false;
 /** The step-1 form, kept between redraws. */
@@ -38,8 +51,6 @@ const styleForm = { folder: "", name: "My style" };
 const view = { mode: "after", filter: "all", select: false, /** @type {Set<string>} */ selected: new Set(), showCut: false };
 let lastPhotosKey = "";
 let pollTimer = 0;
-/** @type {Record<string, boolean>} */
-const peopleDirty = {};
 
 function status(/** @type {string} */ text, error = false) {
   const el = $("status");
@@ -56,8 +67,9 @@ async function call(/** @type {string} */ path, /** @type {unknown} */ [body] = 
       return undefined;
     }
     status("");
-    if (data && typeof data === "object" && "job" in data) {
-      state = data;
+    const next = data && typeof data === "object" && "state" in data ? data.state : data;
+    if (next && typeof next === "object" && "job" in next) {
+      state = next;
       await refreshPhotos(true);
       draw();
     }
@@ -85,7 +97,8 @@ async function refreshPhotos(force = false) {
     lastPhotosKey = "";
     return;
   }
-  const key = `${job.id}:${job.phase}:${job.progress.stage}:${job.progress.done}:${job.counts.edited}:${job.counts.cut}:${job.counts.flagged}:${job.counts.approved}`;
+  const c = job.counts;
+  const key = `${job.id}:${job.phase}:${job.progress.stage}:${job.progress.done}:${c.edited}:${c.awaiting}:${c.cut}:${c.flagged}:${c.approved}`;
   if (!force && key === lastPhotosKey) return;
   lastPhotosKey = key;
   try {
@@ -137,7 +150,7 @@ function autoStep() {
   if (job.phase === "scanning" || job.phase === "failed") return 1;
   if (job.phase === "running") return 4;
   if (job.phase === "done") return 5;
-  if (!job.style) return job.people.length || !job.faces.available ? 2 : 2;
+  if (!job.style) return 2;
   return 4;
 }
 
@@ -169,15 +182,18 @@ function drawSteps() {
   );
 }
 
+/** One header pill per service: grey when not configured, green when its live check passed, red when it failed. */
+function servicePill(/** @type {string} */ id, /** @type {string} */ label, /** @type {string} */ what) {
+  const s = state.services?.[id] ?? { configured: false, hint: "" };
+  const cls = !s.configured ? "pill off" : s.ok === undefined ? "pill" : s.ok ? "pill ok" : "pill bad";
+  const text = !s.configured ? `${label}: off` : s.ok === undefined ? `${label}: checking…` : s.ok ? `${label}: on` : `${label}: error`;
+  const title = `${what}\n${!s.configured ? s.hint : (s.detail ?? "")}`;
+  if (id === "adobe" && s.configured && !s.adobe?.signedIn) return h("a", { class: "pill", href: withToken("/adobe/signin"), title }, "Sign in to Adobe");
+  return h("button", { type: "button", class: cls, title, onclick: () => status(`${label}: ${!s.configured ? s.hint : (s.detail ?? "")}`, s.configured && s.ok === false) }, text);
+}
+
 function drawTools() {
-  const a = state.adobe;
-  const adobe = !a.configured
-    ? h("span", { class: "pill warn", title: "Put ADOBE_CLIENT_ID in .env to enable Lightroom editing" }, "Adobe: not configured")
-    : a.signedIn
-      ? h("span", { class: "pill ok" }, "Adobe: signed in")
-      : h("a", { class: "pill", href: withToken("/adobe/signin") }, "Sign in to Adobe");
-  const faces = state.faces.ok ? h("span", { class: "pill ok" }, "Faces: on") : h("span", { class: "pill warn", title: state.faces.reason ?? "" }, "Faces: off");
-  $("tools").replaceChildren(adobe, faces, h("span", { class: "pill" }, state.job ? "Job open" : "No job"));
+  $("tools").replaceChildren(...SERVICES.map(([id, label, what]) => servicePill(id, label, what)), h("button", { type: "button", class: "pill", title: "Run the service checks again", onclick: () => call("/api/services/check") }, "↻"));
 }
 
 function drawFoot() {
@@ -202,6 +218,8 @@ async function startOver() {
   draw();
 }
 
+const money = (/** @type {number} */ usd) => (usd < 0.01 ? "under $0.01" : `about $${usd.toFixed(2)}`);
+
 // ---------- Step 1: upload dump ----------
 
 function folderField(/** @type {{ label: string, id?: string, value: string, hint?: string, placeholder?: string, canCreate?: boolean, onChange: (v: string) => void }} */ opts) {
@@ -225,6 +243,7 @@ function drawStep1() {
   if (!form.input && state.settings.lastInput && !job) form.input = state.settings.lastInput;
   if (!form.outputTouched) form.output = defaultOutput(form.input);
   const scanning = job?.phase === "scanning";
+  const svc = state.services ?? {};
 
   const main = h(
     "section",
@@ -251,12 +270,16 @@ function drawStep1() {
     "aside",
     { class: "card aside" },
     h("h3", {}, "The whole job is three inputs"),
-    h("ol", {}, h("li", {}, h("strong", {}, "The dump."), " Every file, as it came off the cards."), h("li", {}, h("strong", {}, "Who matters."), " VIP levels for the people the dump shows you."), h("li", {}, h("strong", {}, "Your style."), " 30–50 finished photos; no sliders, no presets.")),
+    h("ol", {}, h("li", {}, h("strong", {}, "The dump."), " Every file, as it came off the cards."), h("li", {}, h("strong", {}, "Who matters."), " VIP levels for the people the dump shows you."), h("li", {}, h("strong", {}, "Your style."), " Finished photos you are proud of; no sliders, no presets.")),
     h("p", {}, "Everything else is automatic: cull, rank, edit, check, deliver."),
-    h("h3", { class: "mt14" }, "Editing engine"),
-    state.adobe.signedIn ? h("p", {}, "Adobe Lightroom is signed in: every photo is developed by Lightroom's engine in the cloud and exported at full size.") : state.adobe.configured ? h("p", {}, h("a", { href: withToken("/adobe/signin") }, "Sign in to Adobe"), " to develop with Lightroom. Without it the built-in editor finishes photos from the camera's preview.") : h("p", {}, "Add ", h("code", {}, "ADOBE_CLIENT_ID"), " to ", h("code", {}, ".env"), " and restart to develop with Lightroom. The built-in editor works without it."),
-    h("h3", { class: "mt14" }, "Face grouping"),
-    state.faces.ok ? h("p", {}, "On. People are found and grouped from the dump, on this computer.") : h("p", {}, "Off. ", state.faces.reason ?? "", " Without it, every frame is treated as L1."),
+    h("h3", { class: "mt14" }, "What leaves this computer"),
+    h("ul", { class: "plain" },
+      h("li", {}, svc.aws?.configured ? "Small thumbnails of every photo go to Amazon Rekognition to find faces and tell who is who." : "Faces are off (no AWS keys): nobody is grouped, every frame counts as L1."),
+      h("li", {}, svc.llm?.configured ? "Small thumbnails go to Gemini to judge bursts, name the parts of the day and set develop values." : "Judgement is off (no Gemini key): culling falls back to sharpness and duplicate rules."),
+      h("li", {}, "Originals leave only if you choose Imagen or Adobe as the engine in step 4, and only the selected frames."),
+    ),
+    h("h3", { class: "mt14" }, "Cost"),
+    h("p", {}, "Faces about $1 and judgement well under $1 per 1,000 photos; Imagen is priced per photo by your plan; Adobe is included in a Lightroom subscription. Step 4 shows the estimate before you start."),
   );
   return h("div", { class: "layout" }, main, aside);
 }
@@ -283,9 +306,9 @@ function progressBlock(/** @type {any} */ job) {
   const p = job.progress;
   const finished = job.phase === "done" || job.phase === "scanned";
   const pct = finished ? 100 : p.total ? Math.round((100 * p.done) / p.total) : 0;
-  const label = { scan: "Reading photos", faces: "Grouping people", edit: "Editing", cull: "Culling", rank: "Ranking", deliver: "Delivering", ingest: "Reading", qc: "Checking", idle: "Working" }[/** @type {string} */ (p.stage)] ?? "Working";
+  const label = { scan: "Reading photos", faces: "Matching faces", style: "Learning the look", edit: "Editing", cull: "Culling", rank: "Ranking", deliver: "Delivering", ingest: "Reading", qc: "Checking", idle: "Working" }[/** @type {string} */ (p.stage)] ?? "Working";
   const seconds = p.startedAt && p.finishedAt ? Math.round((p.finishedAt - p.startedAt) / 1000) : 0;
-  const log = h("pre", { class: "log" }, p.log.slice(-12).join("\n"));
+  const log = h("pre", { class: "log" }, p.log.slice(-14).join("\n"));
   queueMicrotask(() => { log.scrollTop = log.scrollHeight; });
   return h(
     "div",
@@ -306,9 +329,9 @@ function drawStep2() {
       "div",
       { class: "person" },
       h("img", { class: "face", src: withToken(`/api/face/${person.id}`), alt: "" }),
-      h("input", { type: "text", value: person.label, "aria-label": "Name", maxlength: 60, oninput: (/** @type {Event} */ e) => { person.label = /** @type {HTMLInputElement} */ (e.target).value; peopleDirty[person.id] = true; } }),
+      h("input", { type: "text", value: person.label, "aria-label": "Name", maxlength: 60, oninput: (/** @type {Event} */ e) => { person.label = /** @type {HTMLInputElement} */ (e.target).value; savePeople(); } }),
       h("div", { class: "count" }, `${person.count} photo${person.count === 1 ? "" : "s"}`),
-      h("div", { class: "levels" }, LEVELS.map(([id, label]) => h("button", { type: "button", "aria-pressed": String(person.level === id), onclick: () => { person.level = id; peopleDirty[person.id] = true; savePeople(); draw(); } }, label))),
+      h("div", { class: "levels" }, LEVELS.map(([id, label]) => h("button", { type: "button", "aria-pressed": String(person.level === id), onclick: () => { person.level = id; savePeople(true); draw(); } }, label))),
     ),
   );
   const main = h(
@@ -316,17 +339,16 @@ function drawStep2() {
     { class: "card" },
     h("h2", {}, "Set VIP levels"),
     h("p", { class: "lead" }, "Faces grouped from the dump. Names are guessed from how often each person appears — rename anyone, and set how much coverage they get."),
-    !job.faces.available ? h("p", { class: "notice warn" }, "Face grouping is off on this computer. ", job.faces.reason ?? "", " Every frame will be treated as L1 (keep every good frame).") : null,
-    job.faces.available && people.length === 0 ? h("p", { class: "notice" }, "No person appeared in two or more photos, so there are no cards. Every frame is treated as L1.") : null,
+    !job.faces.available ? h("p", { class: "notice warn" }, job.faces.reason ?? "Face grouping is off.", " Every frame will be treated as L1 (keep every good frame).") : null,
+    job.faces.available && people.length === 0 ? h("p", { class: "notice" }, `${job.faces.detected} face(s) were found, but nobody appeared clearly in two or more photos, so there are no cards. Every frame is treated as L1.`) : null,
     h("div", { class: "people" }, cards),
-    people.length ? h("div", { class: "row mt16" }, h("button", { type: "button", onclick: () => savePeople(true) }, "Save names")) : null,
   );
   const aside = h(
     "aside",
     { class: "card aside" },
     h("h3", {}, "What the levels mean"),
     h("div", { class: "legend" }, LEVELS.map(([id, label, text]) => h("div", {}, h("span", { class: "lv" }, label), text))),
-    h("p", { class: "mt12" }, `Pre-filled for a ${job.eventType}. Cut frames stay recoverable later.`),
+    h("p", { class: "mt12" }, `Pre-filled for a ${job.eventType}. Eyes shut on L1 and L2 people is a reason to cut a frame; cut frames stay recoverable later.`),
   );
   return h("div", { class: "layout" }, main, aside);
 }
@@ -334,7 +356,7 @@ function drawStep2() {
 let peopleSaveTimer = 0;
 function savePeople(now = false) {
   clearTimeout(peopleSaveTimer);
-  const send = () => post("/api/people", { people: state.job.people.map((/** @type {any} */ p) => ({ id: p.id, label: p.label, level: p.level })) }).then(() => status(now ? "Names saved." : "")).catch(() => status("Could not save people.", true));
+  const send = () => post("/api/people", { people: state.job.people.map((/** @type {any} */ p) => ({ id: p.id, label: p.label, level: p.level })) }).then(() => status(now ? "Saved." : "")).catch(() => status("Could not save people.", true));
   if (now) send();
   else peopleSaveTimer = window.setTimeout(send, 600);
 }
@@ -345,22 +367,34 @@ function drawStep3() {
   const job = state.job;
   if (!styleForm.folder && state.settings.lastReferences) styleForm.folder = state.settings.lastReferences;
   const current = job.style;
-  const learning = state.busy && job.phase === "scanned" && !current;
+  const learning = state.busy && job.progress.stage === "style";
+  const imagenOn = state.services?.imagen?.configured;
+  if (imagenOn && imagenProfiles === undefined) loadImagenProfiles();
   const main = h(
     "section",
     { class: "card" },
     h("h2", {}, "Your style"),
-    h("p", { class: "lead" }, "Drop in 30–50 finished photos you are proud of. VivahLens reads their look — tone, colour, contrast — and finishes every frame to match. If they were exported from Lightroom with metadata, their exact develop settings are used."),
+    h("p", { class: "lead" }, "Point at a folder of finished photos you are proud of — 30 to 50 is plenty. If they were exported from Lightroom with metadata, their exact develop settings become the style; otherwise the model reads the look from the pictures. Then every frame is finished to match."),
     current ? h("p", { class: "notice ok" }, h("strong", {}, current.name), ` — ${current.summary}`) : h("p", { class: "notice" }, "No style chosen yet."),
-    folderField({ label: "Folder of finished reference photos (JPEG)", id: "refs-folder", value: styleForm.folder, hint: "Only this folder is read, up to 80 photos.", onChange: (v) => { styleForm.folder = v; syncStep3(); } }),
+    folderField({ label: "Folder of finished reference photos (JPEG)", id: "refs-folder", value: styleForm.folder, hint: "Only this folder is read, up to 80 photos. Tip: in Lightroom, export with Metadata → All so the settings travel with the files.", onChange: (v) => { styleForm.folder = v; syncStep3(); } }),
     h("div", { class: "field" }, h("label", {}, "Name this style"), h("input", { type: "text", value: styleForm.name, maxlength: 60, oninput: (/** @type {Event} */ e) => { styleForm.name = /** @type {HTMLInputElement} */ (e.target).value; syncStep3(); } })),
     h(
       "div",
       { class: "row" },
-      h("button", { type: "button", class: "primary", id: "learn-style", disabled: !styleForm.folder || !styleForm.name.trim() || state.busy, onclick: learnStyle }, state.busy ? "Learning…" : "Learn this style"),
+      h("button", { type: "button", class: "primary", id: "learn-style", disabled: !styleForm.folder || !styleForm.name.trim() || state.busy, onclick: learnStyle }, learning ? "Learning…" : "Learn this style"),
       h("button", { type: "button", disabled: state.busy, onclick: () => call("/api/style", [{ mode: "sample" }]) }, "Load sample style"),
     ),
     learning ? progressBlock(job) : null,
+    imagenOn
+      ? h(
+          "div",
+          { class: "mt20" },
+          h("h3", {}, "Or edit with an Imagen profile"),
+          h("p", { class: "hint" }, "Your Imagen account's profiles. A Personal profile is Imagen's reading of your previous Lightroom edits; a Talent profile is a named look. Choosing one also selects Imagen as the engine."),
+          imagenProfiles === undefined ? h("p", { class: "hint" }, "Loading profiles…") : imagenProfiles.length === 0 ? h("p", { class: "hint" }, "No profiles on this account yet.") : null,
+          h("div", { class: "styles" }, (imagenProfiles ?? []).map((p) => h("div", { class: current?.imagenProfile === String(p.key) ? "style-item current" : "style-item" }, h("div", { class: "grow" }, h("div", { class: "name" }, p.name), h("div", { class: "sum" }, `${p.type} profile · for ${p.imageType} files`)), h("button", { type: "button", class: "small", disabled: state.busy, onclick: () => call("/api/style", [{ mode: "imagen", key: p.key }]) }, "Use")))),
+        )
+      : null,
     state.styles.length ? h("h3", { class: "mt20" }, "Saved in your studio") : null,
     h(
       "div",
@@ -379,7 +413,7 @@ function drawStep3() {
     "aside",
     { class: "card aside" },
     h("h3", {}, "No sliders. No presets."),
-    h("p", {}, "The references define the look. Each frame is then corrected for its own exposure and white balance toward that look, so a dark dance floor and a sunny lawn both end up in your style."),
+    h("p", {}, "The references define the look. For each frame the model looks at it beside the two references it most resembles and sets exposure, white balance and tone so the frame lands in your style; the rest of the look comes from the references."),
     h("p", {}, "Learned styles are saved to your studio and offered on future jobs."),
   );
   return h("div", { class: "layout" }, main, aside);
@@ -394,6 +428,19 @@ async function learnStyle() {
   await call("/api/style", [{ mode: "folder", folder: styleForm.folder, name: styleForm.name.trim(), save: true }]);
 }
 
+async function loadImagenProfiles() {
+  imagenProfiles = [];
+  try {
+    const res = await get("/api/imagen/profiles");
+    const body = await res.json();
+    if (res.ok) imagenProfiles = body.profiles;
+    else status(body.error ?? "Could not load Imagen profiles.", true);
+  } catch {
+    status("Could not load Imagen profiles.", true);
+  }
+  draw();
+}
+
 // ---------- Step 4: run ----------
 
 function drawStep4() {
@@ -401,37 +448,42 @@ function drawStep4() {
   const running = job.phase === "running";
   const done = job.phase === "done";
   const c = job.counts;
-  const edited = photos.filter((p) => p.state === "edited").sort((a, b) => (a.capturedAt ?? 0) - (b.capturedAt ?? 0));
+  const svc = state.services ?? {};
+  const edited = photos.filter((p) => p.state === "edited" || p.state === "awaiting-export").sort((a, b) => (a.capturedAt ?? 0) - (b.capturedAt ?? 0));
   const cut = photos.filter((p) => p.state === "cut");
-  const engineRow = h(
-    "div",
-    { class: "field" },
-    h("label", {}, "Editing engine"),
-    h(
-      "div",
-      { class: "choices" },
-      h("button", { type: "button", "aria-pressed": String(job.engine === "adobe"), disabled: running || !state.adobe.signedIn, title: state.adobe.signedIn ? "" : "Sign in to Adobe first", onclick: () => call("/api/engine", [{ engine: "adobe" }]) }, "Adobe Lightroom (cloud)"),
-      h("button", { type: "button", "aria-pressed": String(job.engine === "local"), disabled: running, onclick: () => call("/api/engine", [{ engine: "local" }]) }, "Built-in editor (this computer)"),
-    ),
-    h("p", { class: "hint" }, job.engine === "adobe" ? "Each selected photo is uploaded to your Lightroom catalog, developed with your style, and exported at full size." : "Photos are finished from the camera's full-size preview on this computer; nothing is uploaded."),
-  );
+  const canImagen = svc.imagen?.configured && job.style?.source === "imagen";
+  const canAdobe = svc.adobe?.configured && svc.adobe?.adobe?.signedIn;
+  const engines = [
+    ["imagen", "Imagen", canImagen ? "" : svc.imagen?.configured ? "Choose an Imagen profile in step 3" : svc.imagen?.hint],
+    ["adobe", "Adobe Lightroom (cloud)", canAdobe ? "" : svc.adobe?.configured ? "Sign in to Adobe from the header" : svc.adobe?.hint],
+    ["sidecar", "Lightroom on this computer", ""],
+  ];
+  const estimate = state.estimate;
   const main = h(
     "section",
     { class: "card" },
     h("h2", {}, "Auto cull + edit"),
     h("p", { class: "lead" }, "Press start. Walk away."),
     !job.style ? h("p", { class: "notice warn" }, "Choose a style in step 3 first.") : null,
-    engineRow,
+    h(
+      "div",
+      { class: "field" },
+      h("label", {}, "Editing engine"),
+      h("div", { class: "choices" }, engines.map(([id, label, why]) => h("button", { type: "button", "aria-pressed": String(job.engine === id), disabled: running || !!why, title: why || "", onclick: () => call("/api/engine", [{ engine: id }]) }, label))),
+      h("p", { class: "hint" }, ENGINE_TEXT[/** @type {keyof ENGINE_TEXT} */ (job.engine)]),
+    ),
+    estimate ? h("p", { class: "hint" }, `Estimated cost of this run: ${money(estimate.usd)}${estimate.lines.length ? ` (${estimate.lines.map((l) => l.what).join("; ")})` : ""}.`) : null,
     h(
       "div",
       { class: "row" },
-      h("button", { type: "button", class: "primary", disabled: running || state.busy || !job.style, onclick: () => { stepChosen = true; call("/api/run"); } }, done ? "Run again" : c.edited ? "Continue" : "Start"),
+      h("button", { type: "button", class: "primary", disabled: running || state.busy || !job.style, onclick: () => { stepChosen = true; call("/api/run"); } }, done ? "Run again" : c.edited || c.awaiting ? "Continue" : "Start"),
       running ? h("button", { type: "button", onclick: () => call("/api/cancel") }, "Stop") : null,
       job.failure ? h("span", { class: "notice bad m0" }, job.failure) : null,
     ),
-    h("div", { class: "counters" }, counter(c.raw, "Raw files"), counter(c.cut, "Cut automatically"), counter(c.edited, running ? "Edited so far" : "Edited and delivering")),
+    h("div", { class: "counters" }, counter(c.raw, "Raw files"), counter(c.cut, "Cut automatically"), counter(c.edited + c.awaiting, running ? "Edited so far" : c.awaiting ? "Ready for Lightroom" : "Edited and delivering")),
     running || done ? progressBlock(job) : null,
-    h("h3", { class: "row mt16" }, running ? "Edited so far" : done ? "Edited" : "Nothing edited yet"),
+    done && c.awaiting ? lightroomBox(job) : null,
+    h("h3", { class: "mt16" }, running ? "Edited so far" : done ? (c.awaiting ? "Proposed edits (previews)" : "Edited") : "Nothing edited yet"),
     edited.length ? photoGrid(edited.slice(-120), { after: true }) : h("p", { class: "empty" }, "Edited photos appear here as they finish."),
     h(
       "div",
@@ -454,8 +506,31 @@ function drawStep4() {
         return h("div", { class: `stage ${st}` }, h("span", { class: "dot" }, icon), h("div", {}, h("div", { class: "name" }, name), h("div", { class: "what" }, what)), h("span", { class: "what" }, st === "pending" ? "" : st));
       }),
     ),
+    job.costs && (job.costs.rekognitionCalls || job.costs.llmCalls) ? h("p", { class: "hint mt12" }, `Spent so far: ${job.costs.rekognitionCalls} Rekognition calls, ${job.costs.llmCalls} Gemini calls (${Math.round(job.costs.llmInputTokens / 1000)}k tokens in).`) : null,
   );
   return h("div", { class: "layout" }, main, aside);
+}
+
+/** The hand-off to Lightroom Classic when the sidecar engine is in use. */
+function lightroomBox(/** @type {any} */ job) {
+  return h(
+    "div",
+    { class: "notice" },
+    h("strong", {}, `${job.counts.awaiting} photo(s) are waiting for Lightroom.`),
+    h("ol", { class: "steps-list" },
+      h("li", {}, "In Lightroom Classic: File → Import, choose ", h("code", {}, job.forLightroomDir), " (Add, not Copy). The settings beside each file are read in automatically."),
+      h("li", {}, "If a photo shows no edit: select all, Metadata → Read Metadata from Files."),
+      h("li", {}, "Select all, File → Export: JPEG, full size, file name as is, to ", h("code", {}, job.editedDir), "."),
+      h("li", {}, "Come back here and press ", h("strong", {}, "Scan edited folder"), "."),
+    ),
+    h("div", { class: "row" }, h("button", { type: "button", class: "primary", disabled: state.busy, onclick: scanEdited }, "Scan edited folder"), h("span", { class: "hint" }, "Until then the thumbnails below are previews of the proposed settings, not Lightroom's render.")),
+  );
+}
+
+async function scanEdited() {
+  status("Reading the edited folder…");
+  const res = await call("/api/scan-edited");
+  if (res) status(`${res.matched} photo(s) taken in${res.unmatched?.length ? `; not recognised: ${res.unmatched.slice(0, 5).join(", ")}${res.unmatched.length > 5 ? "…" : ""}` : "."}`);
 }
 
 const counter = (/** @type {number} */ n, /** @type {string} */ label) => h("div", { class: "counter" }, h("div", { class: "big" }, n.toLocaleString()), h("div", { class: "lbl" }, label));
@@ -469,7 +544,7 @@ function cutGrid(/** @type {any[]} */ cut) {
         "li",
         { class: "tile" },
         h("img", { src: withToken(`/api/thumb/${p.id}`), alt: p.name, loading: "lazy", onclick: () => openDetail(p) }),
-        h("div", { class: "reason" }, CUT_REASONS[/** @type {keyof CUT_REASONS} */ (p.cutReason)] ?? p.cutReason ?? ""),
+        h("div", { class: "reason" }, `${CUT_REASONS[/** @type {keyof CUT_REASONS} */ (p.cutReason)] ?? p.cutReason ?? ""}${p.cutNote ? ` — ${p.cutNote}` : ""}`),
         h("div", { class: "meta" }, h("span", { class: "name", title: p.name }, p.name.split("/").pop()), h("button", { type: "button", class: "small", disabled: state.busy, onclick: () => call("/api/restore", [{ ids: [p.id] }]) }, "Bring back")),
       ),
     ),
@@ -498,7 +573,8 @@ function photoGrid(list, opts) {
 
 /** @param {any} p @param {{ after: boolean, select?: boolean }} opts */
 function tile(p, opts) {
-  const src = opts.after && p.after ? `/api/after/${p.id}` : `/api/thumb/${p.id}`;
+  const hasAfter = p.after || p.preview;
+  const src = opts.after && hasAfter ? `/api/after/${p.id}` : `/api/thumb/${p.id}`;
   const selected = view.selected.has(p.id);
   const level = p.level ?? "guest";
   return h(
@@ -506,9 +582,16 @@ function tile(p, opts) {
     { class: selected ? "tile selected" : "tile", "data-id": p.id },
     h("img", { src: withToken(src), alt: p.name, loading: "lazy", onclick: () => (opts.select ? toggleSelect(p.id) : openDetail(p)) }),
     h("span", { class: `badge ${level}` }, level === "guest" ? "Guest" : level),
-    h("span", { class: "flags" }, p.approved ? h("span", { class: "flag ok", title: "Approved" }, "✓") : null, p.retouch ? h("span", { class: "flag warn", title: (p.qc?.flags ?? []).join(", ") || p.retouchNote || "Flagged for retouch" }, "Retouch") : null, p.restored ? h("span", { class: "flag", title: "Brought back after the cull" }, "Restored") : null),
+    h(
+      "span",
+      { class: "flags" },
+      p.approved ? h("span", { class: "flag ok", title: "Approved" }, "✓") : null,
+      p.retouch ? h("span", { class: "flag warn", title: (p.qc?.flags ?? []).join(", ") || p.retouchNote || "Flagged for retouch" }, "Retouch") : null,
+      p.state === "awaiting-export" && opts.after ? h("span", { class: "flag", title: "A local preview of the proposed settings; Lightroom's export replaces it" }, "Preview") : null,
+      p.restored ? h("span", { class: "flag", title: "Brought back after the cull" }, "Restored") : null,
+    ),
     opts.select ? h("input", { type: "checkbox", class: "pick", checked: selected, "aria-label": `Select ${p.name}`, onchange: () => toggleSelect(p.id) }) : null,
-    h("div", { class: "meta" }, h("span", { class: "name", title: p.name }, p.name.split("/").pop()), h("span", {}, p.engine === "adobe" ? "LR" : "")),
+    h("div", { class: "meta" }, h("span", { class: "name", title: p.name }, p.name.split("/").pop()), h("span", {}, p.engine === "adobe" ? "LR" : p.engine === "imagen" ? "Imagen" : "")),
   );
 }
 
@@ -525,8 +608,9 @@ function drawStep5() {
   const c = job.counts;
   const minutes = job.deliveredAt && job.createdAt ? Math.max(1, Math.round((job.deliveredAt - job.createdAt) / 60000)) : null;
   const edited = photos.filter((p) => p.state === "edited").sort((a, b) => (a.capturedAt ?? 0) - (b.capturedAt ?? 0));
+  const awaiting = photos.filter((p) => p.state === "awaiting-export").sort((a, b) => (a.capturedAt ?? 0) - (b.capturedAt ?? 0));
   const cut = photos.filter((p) => p.state === "cut");
-  const list = view.filter === "all" ? edited : view.filter === "flagged" ? edited.filter((p) => p.retouch) : view.filter === "cut" ? cut : edited.filter((p) => (p.level ?? "guest") === view.filter);
+  const list = view.filter === "all" ? edited : view.filter === "flagged" ? edited.filter((p) => p.retouch) : view.filter === "cut" ? cut : view.filter === "awaiting" ? awaiting : edited.filter((p) => (p.level ?? "guest") === view.filter);
   const filters = [
     ["all", `All · ${c.edited}`],
     ["L1", `L1 · ${c.byLevel.L1}`],
@@ -534,6 +618,7 @@ function drawStep5() {
     ["L3", `L3 · ${c.byLevel.L3}`],
     ["guest", `Guests · ${c.byLevel.guest}`],
     ["flagged", `Flagged · ${c.flagged}`],
+    ...(c.awaiting ? [["awaiting", `Awaiting Lightroom · ${c.awaiting}`]] : []),
     ["cut", `Cut · ${c.cut}`],
   ];
   const ids = [...view.selected];
@@ -541,7 +626,8 @@ function drawStep5() {
     "section",
     { class: "card" },
     h("h2", {}, "Delivered"),
-    h("p", { class: "lead" }, minutes ? `Gallery ready ${minutes} minute${minutes === 1 ? "" : "s"} after upload.` : "Gallery ready."),
+    h("p", { class: "lead" }, c.awaiting && !c.edited ? "Proposed edits are ready; the gallery fills in as Lightroom exports arrive." : minutes ? `Gallery ready ${minutes} minute${minutes === 1 ? "" : "s"} after upload.` : "Gallery ready."),
+    c.awaiting ? lightroomBox(job) : null,
     h(
       "div",
       { class: "toolbar" },
@@ -552,7 +638,7 @@ function drawStep5() {
       h("button", { type: "button", class: "primary", disabled: state.busy || !c.edited, onclick: downloadZip }, "Download full-res (zip)"),
     ),
     h("nav", { class: "filters" }, filters.map(([id, label]) => h("button", { type: "button", "aria-pressed": String(view.filter === id), onclick: () => { view.filter = id; view.selected.clear(); draw(); } }, label))),
-    view.filter !== "cut"
+    view.filter !== "cut" && view.filter !== "awaiting"
       ? h(
           "div",
           { class: "toolbar" },
@@ -574,7 +660,7 @@ function drawStep5() {
     "aside",
     { class: "card aside" },
     h("h3", {}, "Delivered, edited in your style"),
-    h("p", {}, h("strong", {}, `${c.edited.toLocaleString()} of ${c.raw.toLocaleString()}`)),
+    h("p", {}, h("strong", {}, `${c.edited.toLocaleString()} of ${c.raw.toLocaleString()}`), c.awaiting ? ` (+${c.awaiting} awaiting Lightroom)` : ""),
     h("h3", { class: "mt12" }, "By VIP level"),
     h("div", { class: "legend" }, LEVELS.map(([id, label]) => h("div", {}, h("span", { class: "lv" }, label), String(c.byLevel[id] ?? 0)))),
     h("h3", { class: "mt12" }, "Review"),
@@ -625,20 +711,22 @@ async function copyGalleryPath() {
 
 function openDetail(/** @type {any} */ p) {
   const dialog = /** @type {HTMLDialogElement} */ ($("detail"));
-  let mode = p.after ? "after" : "before";
+  const hasAfter = p.after || p.preview;
+  let mode = hasAfter ? "after" : "before";
   const img = h("img", { alt: p.name });
   const draw2 = () => {
     img.setAttribute("src", withToken(mode === "after" ? `/api/after/${p.id}` : `/api/thumb/${p.id}`));
     for (const b of dialog.querySelectorAll(".choices button")) b.setAttribute("aria-pressed", String(b.textContent?.toLowerCase() === mode));
   };
   const adj = p.recipe ?? {};
-  const rows = Object.entries(adj).flatMap(([k, v]) => (typeof v === "object" && v ? Object.entries(v).map(([k2, v2]) => [`${k}.${k2}`, String(v2)]) : [[k, String(v)]]));
+  const rows = Object.entries(adj).flatMap(([k, v]) => (typeof v === "object" && v ? Object.entries(v).map(([k2, v2]) => [`${k}.${k2}`, typeof v2 === "object" ? JSON.stringify(v2) : String(v2)]) : [[k, String(v)]]));
+  const j = p.judge;
   dialog.replaceChildren(
     h(
       "div",
       { class: "head" },
-      h("div", {}, h("h3", {}, p.name), h("span", { class: "hint" }, [p.camera, p.capturedAt ? new Date(p.capturedAt).toLocaleString() : "", p.width && p.height ? `${p.width}×${p.height}` : ""].filter(Boolean).join(" · "))),
-      h("div", { class: "row" }, p.after ? h("div", { class: "choices" }, ["before", "after"].map((m) => h("button", { type: "button", class: "small", "aria-pressed": String(mode === m), onclick: () => { mode = m; draw2(); } }, m === "before" ? "Before" : "After"))) : null, p.after ? h("a", { class: "pill", href: withToken(`/api/file/${p.id}`), download: "" }, "Full size") : null, h("button", { type: "button", onclick: () => dialog.close() }, "Close")),
+      h("div", {}, h("h3", {}, p.name), h("span", { class: "hint" }, [p.camera, p.capturedAt ? new Date(p.capturedAt).toLocaleString() : "", p.width && p.height ? `${p.width}×${p.height}` : "", p.faces ? `${p.faces} face${p.faces === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · "))),
+      h("div", { class: "row" }, hasAfter ? h("div", { class: "choices" }, ["before", "after"].map((m) => h("button", { type: "button", class: "small", "aria-pressed": String(mode === m), onclick: () => { mode = m; draw2(); } }, m === "before" ? "Before" : m === "after" && p.preview && !p.after ? "Preview" : "After"))) : null, p.after ? h("a", { class: "pill", href: withToken(`/api/file/${p.id}`), download: "" }, "Full size") : null, h("button", { type: "button", onclick: () => dialog.close() }, "Close")),
     ),
     h(
       "div",
@@ -649,8 +737,12 @@ function openDetail(/** @type {any} */ p) {
         {},
         h("h3", {}, "Edit"),
         rows.length ? h("dl", {}, rows.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])) : h("p", { class: "hint" }, "Not edited yet."),
-        p.qc ? h("p", { class: p.qc.ok ? "notice ok" : "notice warn" }, `Quality check: ${p.qc.ok ? "passed" : p.qc.flags.join(", ")} · style match ${p.qc.styleMatch}%`) : null,
-        p.cutReason ? h("p", { class: "notice" }, `Cut: ${CUT_REASONS[/** @type {keyof CUT_REASONS} */ (p.cutReason)] ?? p.cutReason}`) : null,
+        p.recipeSource ? h("p", { class: "hint" }, `Settings from ${p.recipeSource === "llm" ? "the model" : p.recipeSource === "imagen" ? "Imagen" : "measured statistics"}.`) : null,
+        j ? h("p", { class: "hint" }, `Culling judgement — sharp ${Math.round(j.sharpSubject * 100)}%, eyes ${Math.round(j.eyesOpen * 100)}%, expression ${Math.round(j.expression * 100)}%, composition ${Math.round(j.composition * 100)}%${j.technicalIssue ? ` · ${j.technicalIssue}` : ""}`) : null,
+        p.eyesShut ? h("p", { class: "notice warn" }, "Rekognition: eyes shut on someone who matters.") : null,
+        p.qc ? h("p", { class: p.qc.ok ? "notice ok" : "notice warn" }, `Quality check: ${p.qc.ok ? "passed" : p.qc.flags.join(", ") || "needs a look"} · style match ${p.qc.styleMatch}%${p.qc.note ? ` · ${p.qc.note}` : ""}`) : null,
+        p.cutReason ? h("p", { class: "notice" }, `Cut: ${CUT_REASONS[/** @type {keyof CUT_REASONS} */ (p.cutReason)] ?? p.cutReason}${p.cutNote ? ` — ${p.cutNote}` : ""}`) : null,
+        p.sidecar ? h("p", { class: "hint break" }, `For Lightroom: ${p.sidecar}`) : null,
         p.error ? h("p", { class: "notice bad" }, p.error) : null,
         p.state === "edited"
           ? h(

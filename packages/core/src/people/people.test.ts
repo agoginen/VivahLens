@@ -1,29 +1,27 @@
 import { describe, expect, it } from "vitest";
-import { clusterFaces, type FaceObservation } from "./cluster.js";
+import { clusterMatches, type FaceObservation } from "./cluster.js";
 import { defaultRole, frameLevel, selectForLevel } from "./vip.js";
 
-const face = (photoId: string, embedding: number[], extra: Partial<FaceObservation> = {}): FaceObservation => ({ photoId, embedding, box: [0.1, 0.1, 0.2, 0.3], score: 0.9, ...extra });
+const face = (faceId: string, photoId: string, extra: Partial<FaceObservation> = {}): FaceObservation => ({ faceId, photoId, box: [0.1, 0.1, 0.2, 0.3], confidence: 99, ...extra });
 
-describe("clusterFaces", () => {
-  it("groups similar faces into people, largest group first, and skips tiny or doubtful faces", () => {
-    const a = [1, 0, 0, 0];
-    const b = [0, 1, 0, 0];
-    const clusters = clusterFaces([
-      face("p1", a),
-      face("p2", [0.95, 0.05, 0, 0]),
-      face("p3", b),
-      face("p4", [0.9, 0.1, 0.05, 0]),
-      face("p5", [0, 0, 1, 0], { box: [0, 0, 0.01, 0.01] }), // too small
-      face("p6", [0, 0, 0, 1], { score: 0.2 }), // not sure it is a face
+describe("clusterMatches", () => {
+  it("joins faces through chains of matches, counts distinct photos, and skips tiny or doubtful faces", () => {
+    const faces = [face("f1", "p1"), face("f2", "p2"), face("f3", "p3"), face("f4", "p4"), face("f5", "p5", { box: [0, 0, 0.01, 0.01] }), face("f6", "p6", { confidence: 50 }), face("f7", "p1")];
+    const clusters = clusterMatches(faces, [
+      { a: "f1", b: "f2", similarity: 96 },
+      { a: "f2", b: "f3", similarity: 90 }, // f3 never matched f1 directly, but is the same person through f2
+      { a: "f3", b: "f4", similarity: 70 }, // below the threshold
+      { a: "f5", b: "f1", similarity: 99 }, // f5 is too small to count
+      { a: "f9", b: "f1", similarity: 99 }, // unknown face
     ]);
-    expect(clusters.map((c) => c.members)).toEqual([[0, 1, 3], [2]]);
-    expect(Math.hypot(...clusters[0]!.centroid)).toBeCloseTo(1, 5);
+    expect(clusters.map((c) => c.faceIds)).toEqual([["f1", "f2", "f3"], ["f4"], ["f7"]]);
+    expect(clusters[0]!.photoIds).toEqual(["p1", "p2", "p3"]);
   });
 
-  it("merges more with a lower threshold", () => {
-    const faces = [face("p1", [1, 0]), face("p2", [0.6, 0.8])];
-    expect(clusterFaces(faces, { threshold: 0.7 })).toHaveLength(2);
-    expect(clusterFaces(faces, { threshold: 0.5 })).toHaveLength(1);
+  it("is symmetric in the match direction and honours a custom threshold", () => {
+    const faces = [face("a", "p1"), face("b", "p2")];
+    expect(clusterMatches(faces, [{ a: "b", b: "a", similarity: 88 }])).toHaveLength(1);
+    expect(clusterMatches(faces, [{ a: "b", b: "a", similarity: 88 }], { threshold: 90 })).toHaveLength(2);
   });
 });
 

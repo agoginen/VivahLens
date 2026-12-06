@@ -2,28 +2,43 @@
 
 From card dump to delivered gallery, with three inputs: **the dump, who matters, your style.** Everything else is automatic.
 
-VivahLens reads every file from the event (RAW or JPEG, every camera, no pre-sorting), finds the people in it so you can say who matters, learns your look from 30–50 finished photos, then culls, ranks, edits, checks and delivers — a client gallery with Before/After and full-size JPEGs.
+VivahLens reads every file from the event (RAW or JPEG, every camera, no pre-sorting), finds the people in it so you can say who matters, learns your look from finished photos, then culls, ranks, edits, checks and delivers — a client gallery with Before/After and full-size JPEGs.
 
-> **Status: working prototype.** The whole flow runs end to end on this machine with the built-in editor and is covered by tests (`npm test`). The Adobe Lightroom route is implemented against Adobe's published API and tested against a fake; it has not yet been run against a live Adobe account. Face grouping needs an optional library (see below).
+VivahLens is the orchestrator, not the engine. Every judgement about pixels comes from a paid service you plug in: **Amazon Rekognition** for faces and identity, **Google Gemini** for culling and develop settings, and **Imagen AI** or **Adobe Lightroom** (cloud API, or Lightroom Classic on your computer) for the actual edit. Without any keys the app still runs and tells you exactly what to add.
+
+> **Status: working beta.** Verified live on a real Canon EOS R3 CR3 dump: faces grouped into people by Rekognition, style learned by Gemini from reference JPEGs, per-frame settings, culling judgement, parts of the day, sidecars written for Lightroom. The Imagen and Adobe-cloud engines are implemented against their published APIs and tested against fakes; they need an Imagen API key and an Adobe partner credential respectively, which this repo's author has not yet exercised live.
 
 ## The five steps
 
 | Step | What you do | What VivahLens does |
 |---|---|---|
-| 1 · Upload dump | Pick the event type and the dump folder | Reads every photo (sub-folders too): thumbnails, metadata, sharpness, tone and colour; finds faces |
-| 2 · Set VIP levels | Rename the people cards and set L1 / L2 / L3 / Guest | Groups faces into people, most photographed first, pre-filled with the event's usual roles |
-| 3 · Your style | Point at a folder of 30–50 finished JPEGs (or load the sample) | Learns the look from their pixels — or from the exact Lightroom settings embedded in them. Saved to your studio for next time |
-| 4 · Auto cull + edit | Press **Start**. Walk away | Cull (blur, duplicate bursts, eyes shut) → rank by VIP level → edit every selected frame to your style → quality check → deliver |
+| 1 · Upload dump | Pick the event type and the dump folder | Reads every photo (sub-folders too); thumbnails, metadata, sharpness, tone; **Rekognition** finds every face with eyes-open, sharpness, brightness and pose |
+| 2 · Set VIP levels | Rename the people cards and set L1 / L2 / L3 / Guest | **Rekognition** matches faces across the dump into people, most photographed first, pre-filled with the event's usual roles |
+| 3 · Your style | Point at a folder of finished JPEGs (or pick an Imagen profile, or load the sample) | Lightroom settings inside the files win when most carry them; otherwise **Gemini** reads the look and writes it as develop settings. Saved to your studio |
+| 4 · Auto cull + edit | Pick the engine, press **Start** | Cull → rank by VIP level → settings per frame → edit → quality check → deliver, with a cost estimate first |
 | 5 · Delivered | Review, approve, flag for retouch, download | Gallery with Before/After and VIP filters, full-size JPEGs, one-click ZIP. Cut frames stay recoverable |
 
 ### How the pieces work
 
-- **Cull.** Sharpness (Laplacian variance), near-duplicate bursts (perceptual hash within a 4-second window, best frame kept by sharpness and clipping), and eyes shut on the people who matter (eye-aspect ratio from face landmarks). Nothing is deleted: a cut frame is one click from being edited.
-- **Rank by VIP level.** A frame's level is the highest level of anyone in it. L1 keeps every good frame; L2 drops the softest quarter; L3 keeps the sharper half; guests only the sharpest quarter. The day is split into parts by gaps in the timeline.
-- **Style.** The references are measured (lightness distribution, contrast, colour cast, colourfulness in CIE Lab). Each new frame is measured the same way and a recipe is derived that moves *that frame* toward the look — exposure for the mid-tones, shadows/highlights for the ends, white balance for the cast, saturation for the colourfulness — damped so unusual frames are nudged, not forced. If at least half the references carry Camera Raw settings in their XMP (Lightroom exports with metadata), those exact numbers become the base of the style instead.
-- **Edit.** Two engines. **Adobe Lightroom (cloud):** each selected original (RAW included) is uploaded to your Lightroom catalog, given the recipe as XMP develop settings, and exported full size by Lightroom's own engine. **Built-in:** the recipe is rendered on this computer from the JPEG or the RAW file's embedded full-size preview; nothing is uploaded.
-- **Quality check.** Style match, blown highlights, crushed shadows, faces too dark or too bright. A failed check flags the frame for retouch; it is still delivered.
-- **Deliver.** `edited\` holds the full-size JPEGs (camera EXIF carried over); `gallery\index.html` is a self-contained client gallery (Before/After, VIP filters, full-size links) that opens in any browser; **Download full-res** writes a ZIP next to them.
+- **Faces and people.** Each 1024 px thumbnail goes to Rekognition `IndexFaces` (one call per photo): bounding boxes, confidence, eyes open, smile, pose, sharpness, brightness. Every clear face is then searched against the job's collection and matches are joined (union–find) into people. The collection is deleted when the job is closed.
+- **Cull.** Bursts are found locally (look-alike frames within 4 seconds). Gemini judges every frame in batches of 8 thumbnails — sharp subject, eyes, expression, composition, technical problems — and picks the keeper of each burst. A frame is cut as *unusable* only when the model says a client could not be given it; *eyes shut* needs Rekognition's reading on an L1/L2 person plus the model agreeing. Nothing is deleted: a cut frame is one click from being edited.
+- **Rank by VIP level.** A frame's level is the highest level of anyone in it. L1 keeps every good frame; L2 drops the weakest quarter; L3 keeps the stronger half; guests only the strongest quarter — "strong" by the model's judgement. The day is split into parts by gaps in the timeline and Gemini names them (Haldi, Mehendi, Sangeet, Pheras, Reception… or Arrivals, Cake, Games…).
+- **Style.** If at least half the reference JPEGs carry Camera Raw settings in their XMP (export from Lightroom with *Metadata → All*), those exact sliders become the base. Otherwise Gemini describes the look and proposes the Lightroom settings that recreate it. For each frame, Gemini sees the frame beside the two references it most resembles and sets exposure, white balance and tone so that frame lands in the look.
+- **Edit.** Three engines. **Imagen:** the selected originals go to an Imagen project, are edited with your Imagen profile (Personal = learned from your previous Lightroom edits), exported by Imagen and downloaded. **Adobe Lightroom (cloud):** each original is uploaded to your Lightroom catalog with the settings as XMP and exported full size by Lightroom's engine. **Lightroom on this computer:** nothing is uploaded; the originals are copied into `for-lightroom\` with the settings beside each (sidecar for RAW, embedded for JPEG), you import that folder into Lightroom Classic, export to `edited\`, and press *Scan edited folder*. Until then the page shows local previews of the proposed settings.
+- **Quality check.** Gemini compares each finished frame with its nearest references: style match 0–100, skin/exposure/colour problems, and whether a retoucher should look. Flagged frames are still delivered.
+- **Deliver.** `edited\` holds the full-size JPEGs; `gallery\index.html` is a self-contained client gallery (Before/After, VIP filters, full-size links); **Download full-res** writes a ZIP next to them.
+
+### What leaves the computer, and what it costs
+
+| Service | What is sent | Rough cost |
+|---|---|---|
+| Rekognition | 1024 px thumbnails of every photo | ~$1 per 1,000 photos (index + search) |
+| Gemini | 512 px thumbnails (culling, segments, per-frame settings, QC) | well under $1 per 1,000 photos |
+| Imagen | the **selected originals** | per photo, by your Imagen plan |
+| Adobe cloud | the **selected originals** | included in a Lightroom subscription |
+| Lightroom on this computer | nothing | — |
+
+Step 4 shows the estimate for the job before you press Start, and the sidebar shows what has been spent so far.
 
 ## Run it
 
@@ -32,37 +47,36 @@ Requires **Node 22.13 or newer**.
 ```powershell
 npm install
 npm run build
-npm start            # opens http://127.0.0.1:8787/?t=... in your browser
+copy .env.example .env      # then fill in the keys you have
+npm start                   # opens http://127.0.0.1:8787/?t=... in your browser
 ```
 
-The address carries a one-time token; copy it from the terminal if the browser does not open. Options: `npm start -- --port 9000`, `npm start -- --resume "D:\Shoots\Sharma wedding - VivahLens"` (open a previous job), `--no-open`.
+The address carries a one-time token; copy it from the terminal if the browser does not open. Options: `npm start -- --port 9000`, `npm start -- --resume "D:\Shoots\Sharma wedding - VivahLens"`, `--no-open`.
 
-Then follow the five steps in the page. To try it without a real shoot, pick any folder of JPEGs as the dump and press **Load sample style** in step 3.
+The header shows one pill per service — **Faces**, **Judgement**, **Imagen**, **Adobe** — green when its live check passed, red with the error when it failed, grey with the variable to set when it is not configured. **↻** runs the checks again.
+
+### Headless smoke run
+
+```powershell
+node scripts/smoke.mjs "D:\Shoots\Card dump" --refs "D:\Styles\Warm" --event wedding
+```
+
+Reads the dump, learns the style, runs the pipeline with the sidecar engine and prints counts, timings and spend. Output of the author's run on 12 CR3 files: 12 photos and 20 faces read in 22 s, 4 people found, style learned, 9 sidecars written, 3 frames set aside, 33 Rekognition + 13 Gemini calls ≈ $0.04.
 
 ### Where things go
 
-- Everything a job makes goes to the **Deliver to** folder (default: next to the dump, named `<dump> - VivahLens`): `edited\`, `gallery\`, `VivahLens-delivery.zip`, and `.vivahlens\` (the job's own state and thumbnails, so a job can be resumed). The dump itself is never written to.
+- Everything a job makes goes to the **Deliver to** folder (default: next to the dump, named `<dump> - VivahLens`): `for-lightroom\`, `edited\`, `gallery\`, `VivahLens-delivery.zip`, and `.vivahlens\` (the job's state, thumbnails, previews, face crops). The dump itself is never written to.
 - Saved styles, settings and Adobe tokens live in `%APPDATA%\VivahLens` (override with `VIVAHLENS_HOME`).
 
-### Adobe Lightroom (optional)
+### Setting up the services
 
-1. In the [Adobe Developer Console](https://developer.adobe.com/console) create a project, add the **Lightroom Services** API, and create an OAuth credential. Register the redirect URI `http://localhost:8787/adobe/callback` (change the port if you run on another one).
-2. Copy `.env.example` to `.env` and set `ADOBE_CLIENT_ID` (and `ADOBE_CLIENT_SECRET` for a Web App credential; leave it empty for a Single Page App credential). **Never commit `.env`.**
-3. Restart, click **Sign in to Adobe** in the page header, and sign in with an Adobe ID that has a Lightroom plan (the API works on that account's own catalog). Step 4 then offers **Adobe Lightroom (cloud)** as the engine.
+- **Amazon Rekognition:** create an IAM user with `AmazonRekognitionFullAccess`, make an access key, put `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_REGION` in `.env`.
+- **Gemini:** make a key at Google AI Studio and set `GEMINI_API_KEY`. The default model is `gemini-3.5-flash-lite` with minimal thinking (about 1.5 s a call); `GEMINI_MODEL` overrides it and the client falls back to other Flash-Lite models when one is retired or overloaded.
+- **Imagen:** an Imagen account with API access; set `IMAGEN_API_KEY`. Your Personal and Talent profiles appear in step 3.
+- **Adobe Lightroom (cloud):** a Developer Console project with the Lightroom Services API and an OAuth credential whose redirect URI is `http://localhost:8787/adobe/callback`; set `ADOBE_CLIENT_ID` (and `ADOBE_CLIENT_SECRET` for a Web App credential). Sign in from the header. The API acts on that account's own Lightroom catalog and storage.
+- **Behind a proxy:** set `HTTPS_PROXY` in `.env`; the app's own requests go through it.
 
-Every edited photo becomes an asset in that Lightroom catalog, so it counts against its storage.
-
-### Face grouping (optional)
-
-Step 2 needs a face detector. It is an optional dependency so the rest works without it:
-
-```powershell
-npm install @vladmandic/human @tensorflow/tfjs-node
-# or, if the native TensorFlow build cannot be installed on this machine:
-npm install @vladmandic/human @tensorflow/tfjs-backend-wasm
-```
-
-Restart VivahLens; the header shows **Faces: on**. Models ship inside the package and run on this computer. Without it, every frame is treated as L1 and step 2 says so.
+Never commit `.env`.
 
 ## Test
 
@@ -70,17 +84,19 @@ Restart VivahLens; the header shows **Faces: on**. Models ship inside the packag
 npm test
 ```
 
-The suite includes an end-to-end run through the server: a small generated dump is read, a style is learned from reference JPEGs, the run culls a blurry frame and a duplicate burst, edits the rest with the built-in engine, writes the gallery and ZIP, restores a cut frame, and reopens the saved job. The Adobe client is tested against a fake Lightroom (asset → master → XMP → export → poll).
+No test touches the network. The service clients are exercised against scripted HTTP (including AWS's published Signature V4 test vector), and the end-to-end test drives the real server through all five steps with faked Rekognition and Gemini: a generated dump is read and its people grouped, a style is learned, the model's judgement culls a frame and picks a burst keeper, sidecars are written, a simulated Lightroom export is scanned back in, the gallery and ZIP are produced, a cut frame is restored and the saved job reopened.
 
 ## Layout
 
 | Package | What it is |
 |---|---|
-| `packages/core` | Recipe schema, culling, image statistics, style learning and per-frame recipes, face clustering, VIP rules |
-| `packages/ingest` | Reading JPEGs and the previews inside RAW files, EXIF, XMP |
-| `packages/render` | The built-in editor: draws a recipe onto pixels |
-| `packages/faces` | The optional face detector (`@vladmandic/human`) |
-| `packages/adobe` | Adobe sign-in (OAuth + PKCE) and the Lightroom cloud API client; Camera Raw XMP in and out |
+| `packages/core` | Recipe schema, burst grouping, image statistics, style profile, face clustering (union–find), VIP rules, event parts |
+| `packages/ingest` | Reading JPEGs and the previews inside RAW files (incl. CR3 metadata), EXIF, XMP in and out |
+| `packages/rekognition` | Signature V4 and the Rekognition JSON API: `IndexFaces`, `SearchFaces`, collections |
+| `packages/llm` | Gemini client (schema-bound JSON, retries, model fallback) and the five prompts: judge frames, label segments, propose style, per-frame settings, quality verdict |
+| `packages/imagen` | Imagen AI API client: profiles, project, upload, edit, export |
+| `packages/adobe` | Adobe sign-in (OAuth + PKCE) and the Lightroom cloud API client; Camera Raw XMP compile/parse |
+| `packages/render` | Draws settings onto thumbnails for the local previews |
 | `packages/delivery` | ZIP writing and JPEG finishing |
-| `packages/app` | The local server, the job pipeline, worker threads, the five-step page and the client gallery |
+| `packages/app` | The local server, service wiring and status, the job pipeline, worker threads, the five-step page and the client gallery |
 | `packages/cli` | `vivah`: starts the server and opens the browser |

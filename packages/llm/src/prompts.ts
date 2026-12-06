@@ -1,0 +1,240 @@
+import { z } from "zod";
+import { HSL_COLORS, RecipeAdjustmentsSchema, type RecipeAdjustments } from "@vivahlens/core";
+import type { GeminiClient, ImagePart, JsonSchema } from "./gemini.js";
+
+// The judgement calls the pipeline makes, each as one schema-bound request. Thumbnails only; originals never go anywhere.
+
+const num = (description?: string): JsonSchema => ({ type: "NUMBER", ...(description && { description }) });
+const str = (description?: string): JsonSchema => ({ type: "STRING", ...(description && { description }) });
+
+// ---------- Culling ----------
+
+export interface FrameJudgement {
+  id: string;
+  /** 0 (soft) to 1 (crisp) on the main subject, not the background. */
+  sharpSubject: number;
+  /** 0 (shut) to 1 (open) for the main people; 1 when nobody's eyes are visible. */
+  eyesOpen: number;
+  /** 0 (awkward, mid-blink, mid-word) to 1 (flattering). */
+  expression: number;
+  /** 0 to 1. */
+  composition: number;
+  /** A short technical problem, when there is one. */
+  technicalIssue?: string;
+  /** The frame is clearly unusable for a client: badly blurred subject, severely under/over exposed, accidental shot. */
+  unusable: boolean;
+}
+
+const FrameJudgementSchema = z.object({
+  id: z.string(),
+  sharpSubject: z.number().min(0).max(1),
+  eyesOpen: z.number().min(0).max(1),
+  expression: z.number().min(0).max(1),
+  composition: z.number().min(0).max(1),
+  technicalIssue: z.string().nullable().optional(),
+  unusable: z.boolean(),
+});
+const JudgeReplySchema = z.object({ frames: z.array(FrameJudgementSchema), keep: z.array(z.object({ group: z.string(), frame: z.string() })) });
+
+const JUDGE_SCHEMA: JsonSchema = {
+  type: "OBJECT",
+  properties: {
+    frames: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          id: str("The frame id exactly as given"),
+          sharpSubject: num("0 soft to 1 crisp, judged on the main subject (faces first), not the background"),
+          eyesOpen: num("0 shut to 1 open for the main people; 1 if no eyes are visible"),
+          expression: num("0 awkward (mid-blink, mid-word, grimace) to 1 flattering"),
+          composition: num("0 to 1"),
+          technicalIssue: { type: "STRING", nullable: true, description: "Short technical problem if any (motion blur, missed focus, badly under/over exposed, obstructed, accidental), else null" },
+          unusable: { type: "BOOLEAN", description: "true only when the frame is clearly unusable for a paying client" },
+        },
+        required: ["id", "sharpSubject", "eyesOpen", "expression", "composition", "unusable"],
+      },
+    },
+    keep: {
+      type: "ARRAY",
+      description: "For every group listed, the single frame to keep",
+      items: { type: "OBJECT", properties: { group: str(), frame: str() }, required: ["group", "frame"] },
+    },
+  },
+  required: ["frames", "keep"],
+};
+
+/**
+ * Judges a batch of frames (≤ 8). Frames that belong to a burst are listed as a group, and the model picks the one to
+ * keep from each group as a photographer would: open eyes, best expression, sharpest subject, then composition.
+ */
+export async function judgeFrames(llm: GeminiClient, args: { eventType: string; frames: { id: string; image: ImagePart }[]; groups: { id: string; frames: string[] }[] }): Promise<{ frames: FrameJudgement[]; keep: Map<string, string> }> {
+  const parts: (string | ImagePart)[] = [
+    `You are a professional ${args.eventType} photographer culling a shoot. Judge each frame below. A frame is "unusable" only when a client could not be given it at all. Prefer open eyes, flattering expressions and a sharp main subject; shallow depth of field with a soft background is normal and NOT a problem.`,
+  ];
+  for (const f of args.frames) parts.push(`Frame ${f.id}:`, f.image);
+  if (args.groups.length) {
+    parts.push(`Groups of frames shot within seconds of each other as a burst of the same moment. For each group choose exactly one frame to keep:\n${args.groups.map((g) => `Group ${g.id}: ${g.frames.join(", ")}`).join("\n")}`);
+  } else {
+    parts.push("There are no burst groups in this batch; return an empty keep list.");
+  }
+  const reply = await llm.json({ parts, schema: JUDGE_SCHEMA, validate: (v) => JudgeReplySchema.parse(v), maxOutputTokens: 2048 });
+  const ids = new Set(args.frames.map((f) => f.id));
+  const frames: FrameJudgement[] = reply.frames
+    .filter((f) => ids.has(f.id))
+    .map(({ technicalIssue, ...f }) => ({ ...f, ...(technicalIssue ? { technicalIssue } : {}) }));
+  const keep = new Map<string, string>();
+  for (const k of reply.keep) {
+    const group = args.groups.find((g) => g.id === k.group);
+    if (group && group.frames.includes(k.frame)) keep.set(k.group, k.frame);
+  }
+  return { frames, keep };
+}
+
+// ---------- Parts of the day ----------
+
+/**
+ * Labels the parts of the day already found from gaps in the timeline. A few sample thumbnails per part are enough.
+ * `labels` are the event's usual parts; "Other" is always allowed.
+ */
+export async function labelSegments(llm: GeminiClient, args: { eventType: string; labels: string[]; segments: { index: number; when: string; samples: ImagePart[] }[] }): Promise<Map<number, string>> {
+  const allowed = [...new Set([...args.labels, "Other"])];
+  const parts: (string | ImagePart)[] = [`These are sample photos from consecutive parts of a ${args.eventType}, in time order. Name each part with one of: ${allowed.join(", ")}. Use the same label again when two parts are the same event; use Other when unsure.`];
+  for (const s of args.segments) {
+    parts.push(`Part ${s.index} (${s.when}):`);
+    parts.push(...s.samples);
+  }
+  const schema: JsonSchema = { type: "OBJECT", properties: { parts: { type: "ARRAY", items: { type: "OBJECT", properties: { index: { type: "INTEGER" }, label: { type: "STRING", enum: allowed } }, required: ["index", "label"] } } }, required: ["parts"] };
+  const reply = await llm.json({ parts, schema, validate: (v) => z.object({ parts: z.array(z.object({ index: z.number().int(), label: z.string() })) }).parse(v) });
+  return new Map(reply.parts.filter((p) => allowed.includes(p.label)).map((p) => [p.index, p.label]));
+}
+
+// ---------- Style ----------
+
+const SLIDER_KEYS = ["contrast", "highlights", "shadows", "whites", "blacks", "vibrance", "saturation", "clarity", "texture", "dehaze"] as const;
+
+const SETTINGS_SCHEMA: JsonSchema = {
+  type: "OBJECT",
+  description: "Lightroom develop settings. Omit anything left at its default.",
+  properties: {
+    exposure: num("stops, -5 to 5"),
+    ...Object.fromEntries(SLIDER_KEYS.map((k) => [k, num("-100 to 100")])),
+    whiteBalance: { type: "OBJECT", properties: { tempK: num("Kelvin, 2000 to 50000; omit to keep as shot"), tint: num("-150 to 150") } },
+    hsl: {
+      type: "OBJECT",
+      properties: Object.fromEntries(HSL_COLORS.map((c) => [c, { type: "OBJECT", properties: { hue: num("-100 to 100"), saturation: num("-100 to 100"), luminance: num("-100 to 100") } } as JsonSchema])),
+    },
+    splitToning: { type: "OBJECT", properties: { highlightHue: num("0 to 360"), highlightSaturation: num("0 to 100"), shadowHue: num("0 to 360"), shadowSaturation: num("0 to 100"), balance: num("-100 to 100") } },
+    grain: { type: "OBJECT", properties: { amount: num("0 to 100"), size: num("0 to 100"), roughness: num("0 to 100") } },
+    vignette: { type: "OBJECT", properties: { amount: num("-100 to 100"), midpoint: num("0 to 100"), feather: num("0 to 100"), roundness: num("-100 to 100") } },
+  },
+};
+
+const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v));
+const round = (v: number, digits = 0): number => Number(v.toFixed(digits));
+const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+/** Clamps a model's settings into the recipe's ranges and drops anything it should not have said. */
+export function sanitizeAdjustments(raw: unknown): RecipeAdjustments {
+  const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  if (isNum(r.exposure) && r.exposure !== 0) out.exposure = round(clamp(r.exposure, -5, 5), 2);
+  for (const k of SLIDER_KEYS) if (isNum(r[k]) && r[k] !== 0) out[k] = round(clamp(r[k] as number, -100, 100));
+  const wb = r.whiteBalance as Record<string, unknown> | undefined;
+  if (wb && typeof wb === "object") {
+    const o: Record<string, number> = {};
+    if (isNum(wb.tempK) && wb.tempK >= 2000) o.tempK = round(clamp(wb.tempK, 2000, 50000));
+    if (isNum(wb.tint) && wb.tint !== 0) o.tint = round(clamp(wb.tint, -150, 150));
+    if (Object.keys(o).length) out.whiteBalance = o;
+  }
+  const hsl = r.hsl as Record<string, Record<string, unknown>> | undefined;
+  if (hsl && typeof hsl === "object") {
+    const o: Record<string, Record<string, number>> = {};
+    for (const c of HSL_COLORS) {
+      const band = hsl[c];
+      if (!band || typeof band !== "object") continue;
+      const b: Record<string, number> = {};
+      for (const ch of ["hue", "saturation", "luminance"] as const) if (isNum(band[ch]) && band[ch] !== 0) b[ch] = round(clamp(band[ch] as number, -100, 100));
+      if (Object.keys(b).length) o[c] = b;
+    }
+    if (Object.keys(o).length) out.hsl = o;
+  }
+  const nested = (key: string, ranges: Record<string, [number, number]>) => {
+    const src = r[key] as Record<string, unknown> | undefined;
+    if (!src || typeof src !== "object") return;
+    const o: Record<string, number> = {};
+    for (const [k, [lo, hi]] of Object.entries(ranges)) if (isNum(src[k])) o[k] = round(clamp(src[k] as number, lo, hi));
+    if (Object.keys(o).length && Object.values(o).some((v) => v !== 0)) out[key] = o;
+  };
+  nested("splitToning", { highlightHue: [0, 360], highlightSaturation: [0, 100], shadowHue: [0, 360], shadowSaturation: [0, 100], balance: [-100, 100] });
+  nested("grain", { amount: [0, 100], size: [0, 100], roughness: [0, 100] });
+  nested("vignette", { amount: [-100, 100], midpoint: [0, 100], feather: [0, 100], roundness: [-100, 100] });
+  return RecipeAdjustmentsSchema.parse(out);
+}
+
+export interface ProposedStyle {
+  description: string;
+  adjustments: RecipeAdjustments;
+}
+
+/** The look of a photographer's finished photos as Lightroom settings: a base every frame starts from, and words for the page. */
+export async function proposeStyle(llm: GeminiClient, args: { references: ImagePart[] }): Promise<ProposedStyle> {
+  const parts: (string | ImagePart)[] = [
+    "You are a Lightroom colourist. These are finished photos by one photographer. Describe their consistent look (tone, contrast, colour grading, skin, grain) in two sentences, then give the Lightroom develop settings that would recreate the LOOK on a neutrally exposed, correctly white-balanced photo. Do not set exposure or white balance for a particular frame; those vary per photo. Leave out anything you would keep at its default.",
+    ...args.references,
+  ];
+  const schema: JsonSchema = { type: "OBJECT", properties: { description: str(), settings: SETTINGS_SCHEMA }, required: ["description", "settings"] };
+  const reply = await llm.json({ parts, schema, validate: (v) => z.object({ description: z.string().min(1), settings: z.unknown() }).parse(v), maxOutputTokens: 2048 });
+  const adjustments = sanitizeAdjustments(reply.settings);
+  delete adjustments.exposure;
+  delete adjustments.whiteBalance;
+  return { description: reply.description.trim(), adjustments };
+}
+
+const FRAME_KEYS = ["exposure", "contrast", "highlights", "shadows", "whites", "blacks"] as const;
+
+/**
+ * The settings for one frame: starting from the style's base, the exposure, white balance and tone values that make
+ * this particular frame match the references. Everything else in the base stays.
+ */
+export async function proposeFrameSettings(llm: GeminiClient, args: { frame: ImagePart; references: ImagePart[]; base: RecipeAdjustments; description: string }): Promise<RecipeAdjustments> {
+  const parts: (string | ImagePart)[] = [
+    `You are finishing one photo in a photographer's style. The style: ${args.description}\nBase develop settings already applied to every photo: ${JSON.stringify(args.base)}\nReference photos in the finished style:`,
+    ...args.references,
+    "Photo to finish (as shot, unedited):",
+    args.frame,
+    "Give the FINAL values of exposure (stops), whiteBalance.tempK and whiteBalance.tint, highlights, shadows, whites, blacks and contrast for this photo so that, with the base settings, it matches the references' brightness, warmth and tonal feel. Correct this photo's own exposure and colour cast; do not restate the base's other settings.",
+  ];
+  const schema: JsonSchema = {
+    type: "OBJECT",
+    properties: { exposure: num("stops"), whiteBalance: { type: "OBJECT", properties: { tempK: num(), tint: num() } }, highlights: num(), shadows: num(), whites: num(), blacks: num(), contrast: num(), notes: str("one short line") },
+    required: ["exposure", "whiteBalance"],
+  };
+  const reply = await llm.json({ parts, schema, validate: (v) => (v && typeof v === "object" ? (v as Record<string, unknown>) : {}), maxOutputTokens: 512 });
+  const picked = sanitizeAdjustments(Object.fromEntries(Object.entries(reply).filter(([k]) => (FRAME_KEYS as readonly string[]).includes(k) || k === "whiteBalance")));
+  return RecipeAdjustmentsSchema.parse({ ...args.base, ...picked });
+}
+
+// ---------- Quality check ----------
+
+export const QC_ISSUES = ["skin", "exposure", "colour cast", "blown highlights", "crushed shadows", "soft focus", "other"] as const;
+
+export interface QualityVerdict {
+  /** 0–100, how close the finished frame is to the references. */
+  styleMatch: number;
+  issues: string[];
+  /** Worth a retoucher's look. */
+  retouch: boolean;
+  note?: string;
+}
+
+export async function qualityVerdict(llm: GeminiClient, args: { after: ImagePart; references: ImagePart[] }): Promise<QualityVerdict> {
+  const parts: (string | ImagePart)[] = ["Reference photos in the intended finished style:", ...args.references, "A photo that was just finished to match them:", args.after, "Score how well it matches the references' look (0 to 100) and list any problems a retoucher should fix. Flag retouch when skin, exposure or colour needs a human hand; an ordinary good frame needs none."];
+  const schema: JsonSchema = {
+    type: "OBJECT",
+    properties: { styleMatch: num("0 to 100"), issues: { type: "ARRAY", items: { type: "STRING", enum: [...QC_ISSUES] } }, retouch: { type: "BOOLEAN" }, note: str("one short line") },
+    required: ["styleMatch", "issues", "retouch"],
+  };
+  const reply = await llm.json({ parts, schema, validate: (v) => z.object({ styleMatch: z.number(), issues: z.array(z.string()), retouch: z.boolean(), note: z.string().optional() }).parse(v), maxOutputTokens: 256 });
+  return { styleMatch: Math.round(clamp(reply.styleMatch, 0, 100)), issues: reply.issues.filter((i) => (QC_ISSUES as readonly string[]).includes(i)), retouch: reply.retouch, ...(reply.note && { note: reply.note }) };
+}
