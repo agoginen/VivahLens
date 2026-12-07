@@ -3,7 +3,7 @@ import path from "node:path";
 import type { Correction, CullMetrics, CullReason, EditRecipe, EventType, FrameSubject, ImageStats, Lesson, ReferenceLightroom, StyleProfile, VipLevel } from "@vivahlens/core";
 
 /** 3: frame kinds, face age and gender, cameras with clock offsets, keep ratios, corrections learned from exports. */
-export const JOB_VERSION = 3;
+const JOB_VERSION = 3;
 
 /** The stages of a run, in order. */
 export const STAGES = ["ingest", "cull", "rank", "edit", "qc", "deliver"] as const;
@@ -162,8 +162,6 @@ export interface KeepRules {
   share: { L2: number; L3: number; guest: number };
 }
 
-export const DEFAULT_KEEP: KeepRules["share"] = { L2: 0.75, L3: 0.5, guest: 0.25 };
-
 /** Choices for a run beyond the engine. */
 export interface RunOptions {
   /** Ask the model for a crop in the photographer's usual ratio (default: when the references crop). */
@@ -236,8 +234,8 @@ export interface Job {
 
 const LOG_LINES = 80;
 
-export const jobDir = (output: string): string => path.join(output, ".vivahlens");
-export const jobFile = (output: string): string => path.join(jobDir(output), "job.json");
+const jobDir = (output: string): string => path.join(output, ".vivahlens");
+const jobFile = (output: string): string => path.join(jobDir(output), "job.json");
 export const thumbFile = (output: string, id: string): string => path.join(jobDir(output), "thumbs", `${id}.jpg`);
 export const smallFile = (output: string, id: string): string => path.join(jobDir(output), "small", `${id}.jpg`);
 export const afterThumbFile = (output: string, id: string): string => path.join(jobDir(output), "after", `${id}.jpg`);
@@ -316,7 +314,7 @@ export class JobSaver {
   }
 }
 
-export async function saveJob(job: Job): Promise<void> {
+async function saveJob(job: Job): Promise<void> {
   const file = jobFile(job.output);
   await fs.mkdir(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp`;

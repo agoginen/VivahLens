@@ -1,7 +1,6 @@
 import jpeg from "jpeg-js";
 import { describe, expect, it } from "vitest";
-import { makeExifSegment } from "./exifFixture.js";
-import { insertExif } from "./exifSegment.js";
+import { insertExif, makeExifSegment } from "./exifFixture.js";
 import { findXmpPacket, insertXmpPacket } from "./xmp.js";
 
 const plain = (): Uint8Array => Buffer.from(jpeg.encode({ data: Buffer.alloc(8 * 8 * 4, 128), width: 8, height: 8 }, 80).data);

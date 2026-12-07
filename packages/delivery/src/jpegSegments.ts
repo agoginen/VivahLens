@@ -7,7 +7,7 @@ export interface JpegSegment {
 }
 
 /** A marker segment that sits between scans, located inside `ParsedJpeg.scan`. */
-export interface ScanSegment {
+interface ScanSegment {
   marker: number;
   /** Offsets into `scan`: start inclusive, end exclusive. */
   start: number;

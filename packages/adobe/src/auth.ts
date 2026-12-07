@@ -38,7 +38,7 @@ export interface AdobeStatus {
   redirectUri?: string;
 }
 
-export const DEFAULT_SCOPES = "openid,AdobeID,lr_partner_apis,lr_partner_rendition_apis,offline_access";
+const DEFAULT_SCOPES = "openid,AdobeID,lr_partner_apis,lr_partner_rendition_apis,offline_access";
 const IMS = "https://ims-na1.adobelogin.com";
 /** Refresh this long before the token ends, so a long export never hits an expired token half-way. */
 const EARLY_MS = 120_000;

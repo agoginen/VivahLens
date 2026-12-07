@@ -34,7 +34,7 @@ interface Slot {
 }
 
 /** Workers for this computer: leave a core for the server and the browser. */
-export function defaultWorkers(): number {
+function defaultWorkers(): number {
   return Math.max(1, Math.min(6, os.availableParallelism() - 1));
 }
 

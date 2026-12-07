@@ -1,6 +1,6 @@
 import { segmentText, type JpegSegment } from "./jpegSegments.js";
 
-export const XMP_HEADER = "http://ns.adobe.com/xap/1.0/\0";
+const XMP_HEADER = "http://ns.adobe.com/xap/1.0/\0";
 const DC_NS = "http://purl.org/dc/elements/1.1/";
 /** A JPEG segment holds at most 65533 payload bytes; longer XMP needs the "extended XMP" scheme, which is not written here. */
 const MAX_PAYLOAD = 65533;

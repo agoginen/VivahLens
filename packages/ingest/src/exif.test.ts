@@ -4,8 +4,7 @@ import path from "node:path";
 import jpeg from "jpeg-js";
 import { afterAll, describe, expect, it } from "vitest";
 import { cr3JpegPointers, readExif, tiffJpegPointers } from "./exif.js";
-import { fingerprintFile } from "./fingerprint.js";
-import { loadAnalysis } from "./images.js";
+import { analyzePhoto } from "./images.js";
 
 /** Builds a TIFF with IFD0 (Make, Model, Orientation, ExifIFD) and an Exif IFD, in either byte order. */
 function buildTiff(little: boolean, opts: { orientation?: number; magic?: number } = {}): Buffer {
@@ -153,26 +152,11 @@ describe("where a RAW keeps its JPEG pictures", () => {
   });
 });
 
-describe("fingerprintFile and loadAnalysis", () => {
-  const dir = mkdtempSync(path.join(tmpdir(), "vivah-fp-"));
+describe("analyzePhoto", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "vivah-analysis-"));
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-  it("matches identical files, distinguishes small edits, and handles files larger than the sample", async () => {
-    const big = Buffer.alloc(4 * 1024 * 1024, 7);
-    writeFileSync(path.join(dir, "a.bin"), big);
-    writeFileSync(path.join(dir, "copy.bin"), big);
-    const changedMiddle = Buffer.from(big);
-    changedMiddle[2 * 1024 * 1024] = 9;
-    writeFileSync(path.join(dir, "mid.bin"), changedMiddle);
-    writeFileSync(path.join(dir, "small.bin"), "tiny");
-
-    const [a, copy, mid, small] = await Promise.all(["a.bin", "copy.bin", "mid.bin", "small.bin"].map((n) => fingerprintFile(path.join(dir, n))));
-    expect(a).toBe(copy);
-    expect(a).not.toBe(mid);
-    expect(small).toHaveLength(64);
-  });
-
-  it("derives gray image, scene stats and EXIF from a single decode", async () => {
+  it("derives the grey picture, tone and colour statistics and EXIF from a single decode", async () => {
     // Warm (red-heavy) mid-bright image.
     const [w, h] = [64, 48];
     const rgba = Buffer.alloc(w * h * 4, 255);
@@ -180,10 +164,12 @@ describe("fingerprintFile and loadAnalysis", () => {
     const file = path.join(dir, "warm.jpg");
     writeFileSync(file, Buffer.from(jpeg.encode({ data: rgba, width: w, height: h }, 90).data));
 
-    const a = await loadAnalysis({ id: "warm", kind: "photo", path: file });
+    const a = await analyzePhoto({ id: "warm", kind: "photo", path: file });
+    expect([a.width, a.height]).toEqual([64, 48]);
     expect([a.gray.width, a.gray.height]).toEqual([64, 48]);
-    expect(a.scene.meanLuma).toBeGreaterThan(120);
-    expect(a.scene.tempK).toBeLessThan(5000);
+    expect(a.stats.meanL).toBeGreaterThan(50);
+    expect(a.stats.meanB).toBeGreaterThan(0); // warm: yellow side of the b* axis
     expect(a.exif).toEqual({});
+    expect(a.xmp).toBeUndefined();
   });
 });

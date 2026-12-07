@@ -31,15 +31,3 @@ export function injectCredit(jpeg: Uint8Array, credit: Credit): Uint8Array {
   if (iim) headers.splice(metadataInsertIndex(headers), 0, iim);
   return buildJpeg(headers, parsed.scan, parsed.trailer);
 }
-
-/** Creator and copyright as a reader would see them: XMP first, then IPTC. For verification. */
-export function readCredit(jpeg: Uint8Array): Credit {
-  const parsed = parseJpeg(jpeg);
-  const xmp = parsed?.headers.find(isXmpSegment);
-  const text = xmp ? xmpText(xmp) : "";
-  const unescape = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
-  const creator = /<dc:creator>[\s\S]*?<rdf:li[^>]*>([\s\S]*?)<\/rdf:li>/.exec(text)?.[1];
-  const copyright = /<dc:rights>[\s\S]*?<rdf:li[^>]*>([\s\S]*?)<\/rdf:li>/.exec(text)?.[1];
-  const iptc = readIptc(jpeg);
-  return { creator: creator !== undefined ? unescape(creator) : iptc.creator, copyright: copyright !== undefined ? unescape(copyright) : iptc.copyright };
-}

@@ -25,7 +25,7 @@ export interface ImagenProfile {
   imageType: "RAW" | "JPG";
 }
 
-export type ImagenPhotographyType = "NO_TYPE" | "OTHER" | "PORTRAITS" | "WEDDING" | "REAL_ESTATE" | "LANDSCAPE_NATURE" | "EVENTS" | "FAMILY_NEWBORN" | "BOUDOIR" | "SPORTS" | "SCHOOL";
+type ImagenPhotographyType = "NO_TYPE" | "OTHER" | "PORTRAITS" | "WEDDING" | "REAL_ESTATE" | "LANDSCAPE_NATURE" | "EVENTS" | "FAMILY_NEWBORN" | "BOUDOIR" | "SPORTS" | "SCHOOL";
 
 export interface ImagenEditOptions {
   profileKey: number;

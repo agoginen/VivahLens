@@ -6,7 +6,7 @@ import { HSL_COLORS, type EditRecipe, type HslColor, type RecipeAdjustments, typ
 const NS = "http://ns.adobe.com/camera-raw-settings/1.0/";
 
 /** Fields whose Camera Raw names Adobe documents or Lightroom has long written. */
-export const BASIC_FIELDS = [
+const BASIC_FIELDS = [
   "exposure",
   "contrast",
   "whiteBalance",
@@ -23,10 +23,10 @@ export const BASIC_FIELDS = [
 ] as const;
 
 /** Fields whose names come from ExifTool's table rather than Adobe's documentation; Lightroom reads them like any other. */
-export const EXTENDED_FIELDS = ["clarity", "texture", "dehaze", "toneCurve", "crop", "vignette", "grain"] as const;
+const EXTENDED_FIELDS = ["clarity", "texture", "dehaze", "toneCurve", "crop", "vignette", "grain"] as const;
 
 /** Recipe fields translated to Camera Raw settings. */
-export const SUPPORTED_FIELDS = [...BASIC_FIELDS, ...EXTENDED_FIELDS] as const;
+const SUPPORTED_FIELDS = [...BASIC_FIELDS, ...EXTENDED_FIELDS] as const;
 
 const signed = (n: number, digits = 0): string => {
   const s = n.toFixed(digits);
@@ -36,7 +36,7 @@ const int = (n: number) => String(Math.round(n));
 const sint = (n: number) => signed(Math.round(n));
 const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));
 
-export interface CrsOutput {
+interface CrsOutput {
   /** `crs:` attributes, by name without the prefix. */
   attributes: Record<string, string>;
   /** Settings that are lists, written as child elements (`<crs:Name><rdf:Seq><rdf:li>â€¦`): the tone curve. */
@@ -302,14 +302,14 @@ export function readLightroomSetup(xmp: string): ReferenceLightroom | undefined 
 
 
 /** The text items of a list setting stored as `<crs:Name><rdf:Seq><rdf:li>â€¦</rdf:li>â€¦</rdf:Seq></crs:Name>`, such as the tone curve. */
-export function readCrsSequence(xmp: string, name: string): string[] {
+function readCrsSequence(xmp: string, name: string): string[] {
   const element = new RegExp(`<crs:${name}\\b[^>]*>([\\s\\S]*?)</crs:${name}>`).exec(xmp);
   if (!element) return [];
   return [...element[1]!.matchAll(/<rdf:li>([^<]*)<\/rdf:li>/g)].map((m) => m[1]!.trim());
 }
 
 /** Camera Raw settings from an XMP packet: attribute form (`crs:Key="v"`) and simple element form (`<crs:Key>v</crs:Key>`). */
-export function readCrsSettings(xmp: string): Record<string, string> {
+function readCrsSettings(xmp: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const m of xmp.matchAll(/\bcrs:([A-Za-z0-9]+)="([^"]*)"/g)) out[m[1]!] = m[2]!;
   for (const m of xmp.matchAll(/<crs:([A-Za-z0-9]+)>([^<]*)<\/crs:\1>/g)) out[m[1]!] ??= m[2]!.trim();

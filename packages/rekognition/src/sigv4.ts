@@ -27,7 +27,7 @@ const sha256 = (data: string | Uint8Array): string => createHash("sha256").updat
 const hmac = (key: string | Buffer, data: string): Buffer => createHmac("sha256", key).update(data, "utf8").digest();
 
 /** `YYYYMMDDTHHMMSSZ` and `YYYYMMDD` as SigV4 wants them. */
-export function amzDate(now: Date): { amzDate: string; dateStamp: string } {
+function amzDate(now: Date): { amzDate: string; dateStamp: string } {
   const iso = now.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
   return { amzDate: iso, dateStamp: iso.slice(0, 8) };
 }

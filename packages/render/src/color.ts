@@ -35,11 +35,6 @@ export function linearToSrgb(x: number): number {
   return LINEAR_TO_SRGB[i]! + (LINEAR_TO_SRGB[i + 1]! - LINEAR_TO_SRGB[i]!) * (t - i);
 }
 
-export function srgbToLinear(v: number): number {
-  const c = clamp01(v);
-  return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-}
-
 /** Rec. 709 weights: the brightness of an (encoded or linear) RGB triple. */
 export const luma = (r: number, g: number, b: number): number => 0.2126 * r + 0.7152 * g + 0.0722 * b;
 

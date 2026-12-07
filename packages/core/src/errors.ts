@@ -31,7 +31,3 @@ export class VivahError extends Error {
     this.name = "VivahError";
   }
 }
-
-export function errorCodeOf(err: unknown): ErrorCode | "UNKNOWN" {
-  return err instanceof VivahError ? err.code : "UNKNOWN";
-}

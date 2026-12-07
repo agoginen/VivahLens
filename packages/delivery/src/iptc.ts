@@ -1,4 +1,4 @@
-import { buildJpeg, metadataInsertIndex, parseJpeg, segmentText, type JpegSegment } from "./jpegSegments.js";
+import { parseJpeg, segmentText, type JpegSegment } from "./jpegSegments.js";
 
 export interface IptcFields {
   /** Copyright notice (IPTC 2:116, at most 128 bytes). */
@@ -86,19 +86,6 @@ export function iptcOnlySegment(seg: JpegSegment): JpegSegment | undefined {
   if (complete && iptc.length === resources.length) return seg;
   const iim = Buffer.concat(iptc.map((r) => Buffer.from(seg.bytes.subarray(r.dataStart, r.dataStart + r.size))));
   return iim.length <= 65_000 ? irbSegment(iim) : undefined;
-}
-
-/**
- * Writes copyright/creator into the JPEG's IPTC block without re-encoding, replacing any previous IPTC block
- * (other Photoshop resources are dropped with it, which keeps the file free of stale caption or location data).
- */
-export function injectIptc(jpeg: Uint8Array, fields: IptcFields): Uint8Array {
-  const parsed = parseJpeg(jpeg);
-  const segment = iptcSegment(fields);
-  if (!parsed || !segment) return jpeg;
-  const headers = parsed.headers.filter((h) => !isPhotoshop(h));
-  headers.splice(metadataInsertIndex(headers), 0, segment);
-  return buildJpeg(headers, parsed.scan, parsed.trailer);
 }
 
 /** Reads copyright/creator back from a JPEG's IPTC block, for verification. Tolerates malformed data. */

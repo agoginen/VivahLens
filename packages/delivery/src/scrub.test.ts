@@ -1,6 +1,6 @@
 import jpeg from "jpeg-js";
 import { describe, expect, it } from "vitest";
-import { injectCredit, readCredit } from "./credit.js";
+import { injectCredit } from "./credit.js";
 import { scrubGps } from "./gps.js";
 import { readIptc } from "./iptc.js";
 import { buildJpeg, parseJpeg } from "./jpegSegments.js";
@@ -18,6 +18,7 @@ import {
   marked,
   OTHER_MARKER,
   photoshopApp,
+  readCredit,
   scanHex,
   solidJpeg,
   tiffWithGps,

@@ -4,7 +4,7 @@ import path from "node:path";
 import jpeg from "jpeg-js";
 import { afterAll, describe, expect, it } from "vitest";
 import { extractEmbeddedJpeg } from "./embeddedJpeg.js";
-import { loadGray, loadPreview, scanFolder } from "./images.js";
+import { analyzePhoto, scanFolder } from "./images.js";
 
 /** A JPEG with a horizontal ramp plus detail, so it decodes to something non-trivial. */
 function makeJpeg(width: number, height: number): Buffer {
@@ -58,23 +58,25 @@ describe("loading from files", () => {
     expect((await scanFolder(dir)).map((a) => a.id)).toEqual(["A.jpg", "B.NEF", "broken.CR3"]);
   });
 
-  it("produces a downscaled JPEG preview that is never upscaled", async () => {
-    const big = await loadPreview({ id: "B", kind: "photo", path: path.join(dir, "B.NEF") }, { maxEdge: 200 });
-    const decoded = jpeg.decode(Buffer.from(big.dataBase64, "base64"));
-    expect([decoded.width, decoded.height]).toEqual([200, 150]);
+  it("decodes a RAW file's embedded preview, shrinks the thumbnail to the long edge asked for, and never upscales", async () => {
+    const big = await analyzePhoto({ id: "B", kind: "photo", path: path.join(dir, "B.NEF") }, { thumbEdge: 200 });
+    expect([big.width, big.height]).toEqual([400, 300]);
+    const thumb = jpeg.decode(Buffer.from(big.thumb.dataBase64, "base64"));
+    expect([thumb.width, thumb.height]).toEqual([200, 150]);
 
-    const small = await loadPreview({ id: "A", kind: "photo", path: path.join(dir, "A.jpg") }, { maxEdge: 2048 });
-    expect(jpeg.decode(Buffer.from(small.dataBase64, "base64")).width).toBe(100);
+    const small = await analyzePhoto({ id: "A", kind: "photo", path: path.join(dir, "A.jpg") }, { thumbEdge: 2048 });
+    expect(jpeg.decode(Buffer.from(small.thumb.dataBase64, "base64")).width).toBe(100);
   });
 
-  it("produces a grayscale image sized for culling", async () => {
-    const gray = await loadGray({ id: "B", kind: "photo", path: path.join(dir, "B.NEF") }, { maxEdge: 100 });
-    expect([gray.width, gray.height, gray.data.length]).toEqual([100, 75, 7500]);
-    expect(gray.data[0]).toBeLessThan(gray.data[99]!);
+  it("analyses a photo in one decode: grey picture for culling and tone statistics", async () => {
+    const a = await analyzePhoto({ id: "B", kind: "photo", path: path.join(dir, "B.NEF") }, { thumbEdge: 200 });
+    expect([a.gray.width, a.gray.height, a.gray.data.length]).toEqual([200, 150, 30000]);
+    expect(a.gray.data[0]).toBeLessThan(a.gray.data[199]!);
+    expect(a.stats.meanL).toBeGreaterThan(0);
   });
 
   it("reports unreadable assets with a stable error code", async () => {
-    await expect(loadGray({ id: "x", kind: "photo", path: path.join(dir, "broken.CR3") })).rejects.toMatchObject({
+    await expect(analyzePhoto({ id: "x", kind: "photo", path: path.join(dir, "broken.CR3") })).rejects.toMatchObject({
       code: "ASSET_UNREADABLE",
     });
   });

@@ -1,14 +1,7 @@
 import type { GrayImage } from "../types.js";
 import { clippedShare, differenceHash, hammingDistance, laplacianVariance } from "./metrics.js";
 
-export interface CullInput {
-  id: string;
-  image: GrayImage;
-  /** Capture time in ms. When given, only frames taken within `burstWindowMs` of each other can be near-duplicates. */
-  time?: number;
-}
-
-/** Why a frame was set aside. `cullBatch` produces the first two; the pipeline adds the others from face and VIP checks. */
+/** Why a frame was set aside. `cullFromMetrics` produces the first two; the pipeline adds the others from face and VIP checks. */
 export type CullReason = "blurry" | "duplicate" | "closed-eyes" | "not-selected" | "quality" | "rejected";
 
 /** What a frame is of. An album needs its details, venue and documents as much as its people; those have no faces to rank by. */
@@ -64,14 +57,6 @@ const sameCamera = (a: { camera?: string }, b: { camera?: string }): boolean => 
 function bestOfBurst(group: readonly Frame[]): Frame {
   const sharpest = Math.max(...group.map((f) => f.score));
   return group.filter((f) => f.score >= sharpest * NEAR_TIE).reduce((a, b) => (b.clipped < a.clipped || (b.clipped === a.clipped && b.score > a.score) ? b : a));
-}
-
-/** Rejects blurry frames and keeps only the best frame of each near-duplicate group. Order is preserved. */
-export function cullBatch(items: readonly CullInput[], opts: CullOptions = {}): CullResult {
-  return cullFromMetrics(
-    items.map((item) => cullMetrics(item.id, item.image, item.time)),
-    opts,
-  );
 }
 
 /**

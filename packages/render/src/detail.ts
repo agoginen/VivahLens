@@ -2,7 +2,7 @@ import { boxBlur, gaussianBlur } from "./blur.js";
 import { clamp, clamp01, luma, smoothstep } from "./color.js";
 
 /** Brightness plane of encoded pixels. */
-export function lumaPlane(px: Float32Array): Float32Array {
+function lumaPlane(px: Float32Array): Float32Array {
   const plane = new Float32Array(px.length / 3);
   for (let i = 0, p = 0; i < px.length; i += 3, p++) plane[p] = luma(px[i]!, px[i + 1]!, px[i + 2]!);
   return plane;

@@ -7,8 +7,6 @@ const round = (v: number, digits = 0): number => Number(v.toFixed(digits));
 
 /** How strongly a photo is pulled toward the targets; 1 would try to match them exactly, which over-corrects unusual frames. */
 const PULL = 0.7;
-/** The colour temperature a preview takes the camera to have balanced to when nothing better is known (daylight). */
-export const AS_SHOT_K = 5500;
 
 /**
  * The recipe for one photo: the style's base adjustments, plus corrections that move this frame's own tones and colours

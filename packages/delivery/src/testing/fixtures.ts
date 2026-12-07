@@ -1,8 +1,21 @@
 import jpeg from "jpeg-js";
+import { readIptc } from "../iptc.js";
 import { parseJpeg } from "../jpegSegments.js";
-import { isXmpSegment, xmpText } from "../xmp.js";
+import { isXmpSegment, xmpText, type Credit } from "../xmp.js";
 
-/** Builders for the JPEG and TIFF files the delivery tests need. Not part of the package build. */
+/** Builders for the JPEG and TIFF files the delivery tests need, and readers that check what was written. Not part of the package build. */
+
+/** Creator and copyright as a reader would see them: XMP first, then IPTC. */
+export function readCredit(data: Uint8Array): Credit {
+  const parsed = parseJpeg(data);
+  const xmp = parsed?.headers.find(isXmpSegment);
+  const text = xmp ? xmpText(xmp) : "";
+  const unescape = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+  const creator = /<dc:creator>[\s\S]*?<rdf:li[^>]*>([\s\S]*?)<\/rdf:li>/.exec(text)?.[1];
+  const copyright = /<dc:rights>[\s\S]*?<rdf:li[^>]*>([\s\S]*?)<\/rdf:li>/.exec(text)?.[1];
+  const iptc = readIptc(data);
+  return { creator: creator !== undefined ? unescape(creator) : iptc.creator, copyright: copyright !== undefined ? unescape(copyright) : iptc.copyright };
+}
 
 export const solidJpeg = (w: number, h: number, rgb: [number, number, number], quality = 90) => {
   const data = Buffer.alloc(w * h * 4, 255);
@@ -21,7 +34,7 @@ export const app = (marker: number, payload: Buffer) => Buffer.concat([Buffer.fr
 /** A recognisable 32-bit pattern; `contains` finds it in either byte order. */
 export const GPS_MARKER = 0xdeadbeef;
 export const OTHER_MARKER = 0x0badf00d;
-export const NEXT_IFD = 0x00c0ffee;
+const NEXT_IFD = 0x00c0ffee;
 
 export const contains = (buf: Uint8Array, value: number) => {
   const big = Buffer.alloc(4);
@@ -74,8 +87,8 @@ export function tiffWithGps(little: boolean, orientation = 1): Buffer {
   return b;
 }
 
-export type FieldValue = number | Buffer | { ifd: number } | { blob: Buffer };
-export interface Field {
+type FieldValue = number | Buffer | { ifd: number } | { blob: Buffer };
+interface Field {
   tag: number;
   type: number;
   count: number;

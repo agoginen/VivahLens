@@ -1,16 +1,10 @@
-import { unsupportedFields, type EditRecipe } from "@vivahlens/core";
+import type { EditRecipe } from "@vivahlens/core";
 import { downscale } from "@vivahlens/ingest";
 import { applyHsl, applySaturation, applySplitToning, applyVibrance } from "./colorOps.js";
 import { clamp01, linearToSrgb, srgb8ToLinear, type Rgba } from "./color.js";
 import { applyDehaze, applyGrain, applyLocalContrast, applyNoiseReduction, applySharpening, applyVignette } from "./detail.js";
 import { cropGeometry, sampleCrop } from "./geometry.js";
 import { applyCurveLut, applyGains, applyLumaLut, buildCurveLut, buildToneLut, DEFAULT_AS_SHOT_K, whiteBalanceGains } from "./tone.js";
-
-/** The recipe fields this renderer turns into pixels. A `.cube` look-up table and video edits are not among them. */
-export const RENDER_FIELDS = [
-  "exposure", "contrast", "whiteBalance", "highlights", "shadows", "whites", "blacks", "vibrance", "saturation",
-  "clarity", "texture", "dehaze", "toneCurve", "hsl", "splitToning", "crop", "vignette", "grain", "noiseReduction", "sharpening",
-] as const;
 
 export interface RenderOptions {
   /** The temperature the picture was balanced to when it was made; a recipe's temperature is a change from this. */
@@ -22,9 +16,6 @@ export interface RenderOptions {
   /** Seeds film grain, so the same inputs always give the same pixels. */
   seed?: number;
 }
-
-/** Recipe fields that will not show in a render, so a UI can say so rather than show an edit that is not there. */
-export const unrenderedFields = (recipe: EditRecipe) => unsupportedFields(recipe, RENDER_FIELDS);
 
 /**
  * Draws a recipe onto a picture: a plain-TypeScript approximation of what Lightroom or RawTherapee would do with the

@@ -113,7 +113,7 @@ export function lightroomHabits(references: readonly Reference[]): LightroomHabi
 }
 
 /** A few words on the habits, for the page. */
-export function describeLightroom(habits: LightroomHabits): string {
+function describeLightroom(habits: LightroomHabits): string {
   const parts: string[] = [];
   if (habits.cameraProfile) parts.push(`${habits.cameraProfile} profile`);
   if (habits.lensCorrections !== undefined) parts.push(habits.lensCorrections ? "lens corrections on" : "lens corrections off");

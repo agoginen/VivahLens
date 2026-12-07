@@ -96,7 +96,7 @@ export function imageStats(img: Rgba, opts: { step?: number } = {}): ImageStats 
   };
 }
 
-export const STAT_KEYS = ["meanL", "stdL", "p5L", "p50L", "p95L", "meanA", "meanB", "meanChroma", "clippedHigh", "clippedLow"] as const satisfies readonly (keyof ImageStats)[];
+const STAT_KEYS = ["meanL", "stdL", "p5L", "p50L", "p95L", "meanA", "meanB", "meanChroma", "clippedHigh", "clippedLow"] as const satisfies readonly (keyof ImageStats)[];
 
 /** The element-wise median of several measurements: what the typical reference photo looks like, unmoved by one odd frame. */
 export function medianStats(all: readonly ImageStats[]): ImageStats {

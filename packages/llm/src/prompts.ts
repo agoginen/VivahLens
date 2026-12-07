@@ -257,7 +257,7 @@ export async function proposeFrameSettings(
 
 // ---------- Quality check ----------
 
-export const QC_ISSUES = ["skin", "exposure", "colour cast", "blown highlights", "crushed shadows", "soft focus", "other"] as const;
+const QC_ISSUES = ["skin", "exposure", "colour cast", "blown highlights", "crushed shadows", "soft focus", "other"] as const;
 
 export interface QualityVerdict {
   /** 0–100, how close the finished frame is to the references. */

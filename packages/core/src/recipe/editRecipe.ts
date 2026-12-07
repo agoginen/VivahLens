@@ -81,14 +81,3 @@ export const EditRecipeSchema = z.object({
 
 export type EditRecipe = z.infer<typeof EditRecipeSchema>;
 export type RecipeAdjustments = NonNullable<EditRecipe["adjustments"]>;
-export type RecipeField = keyof RecipeAdjustments;
-
-/** Adjustment fields a recipe actually sets. */
-export function recipeFields(recipe: EditRecipe): RecipeField[] {
-  return (Object.keys(recipe.adjustments) as RecipeField[]).filter((k) => recipe.adjustments[k] !== undefined);
-}
-
-/** Fields the adapter cannot honor, so the UI can warn before a job runs. */
-export function unsupportedFields(recipe: EditRecipe, supported: readonly string[]): RecipeField[] {
-  return recipeFields(recipe).filter((f) => !supported.includes(f));
-}

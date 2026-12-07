@@ -51,3 +51,14 @@ export function makeExifSegment(opts: ExifFixture = {}): Uint8Array {
   segment.set(tiff, 10);
   return segment;
 }
+
+/** Puts an EXIF block into a JPEG that has none (the encoder writes none): after the JFIF header when there is one, else first. */
+export function insertExif(jpeg: Uint8Array, segment: Uint8Array): Uint8Array {
+  let at = 2;
+  if (jpeg[2] === 0xff && jpeg[3] === 0xe0) at = 4 + ((jpeg[4]! << 8) | jpeg[5]!);
+  const out = new Uint8Array(jpeg.length + segment.length);
+  out.set(jpeg.subarray(0, at), 0);
+  out.set(segment, at);
+  out.set(jpeg.subarray(at), at + segment.length);
+  return out;
+}

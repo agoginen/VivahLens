@@ -23,7 +23,7 @@ export interface BoundingBox {
 }
 
 /** The parts of Rekognition's FaceDetail the pipeline uses. */
-export interface FaceDetail {
+interface FaceDetail {
   BoundingBox: BoundingBox;
   Confidence?: number;
   EyesOpen?: { Value: boolean; Confidence: number };

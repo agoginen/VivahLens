@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { suggestClockOffsets, type ClockFrame } from "../culling/clocks.js";
 import { clusterMatches, type FaceObservation } from "./cluster.js";
-import { defaultRole, EVENT_PARTS, EVENT_ROLES, EVENT_TYPES, frameLevel, selectForLevel, suggestRoles } from "./vip.js";
+import { EVENT_PARTS, EVENT_TYPES, frameLevel, selectForLevel, suggestRoles } from "./vip.js";
 
 const face = (faceId: string, photoId: string, extra: Partial<FaceObservation> = {}): FaceObservation => ({ faceId, photoId, box: [0.1, 0.1, 0.2, 0.3], confidence: 99, ...extra });
 
@@ -27,12 +27,6 @@ describe("clusterMatches", () => {
 });
 
 describe("VIP rules", () => {
-  it("names people by how often they appear, per event", () => {
-    expect(defaultRole("wedding", 0)).toEqual({ label: "Bride", level: "L1" });
-    expect(defaultRole("birthday", 0)).toEqual({ label: "Birthday person", level: "L1" });
-    expect(defaultRole("wedding", 40)).toEqual({ label: "Person 41", level: "guest" });
-  });
-
   it("ranks a frame by its most important person", () => {
     expect(frameLevel([])).toBe("guest");
     expect(frameLevel(["L3", "guest", "L2"])).toBe("L2");
@@ -84,10 +78,10 @@ describe("VIP rules", () => {
     expect(birthday.get("sib")).toEqual({ label: "Child", level: "L3" });
     expect(birthday.get("mum")).toEqual({ label: "Mother", level: "L2" });
 
-    // Every event type has roles and parts; corporate events have a host and attendees, anniversaries a wife and husband.
+    // Every event type has parts and suggested roles; corporate events have a host and attendees, anniversaries a wife and husband.
     for (const { id } of EVENT_TYPES) {
-      expect(EVENT_ROLES[id].length).toBeGreaterThan(0);
       expect(EVENT_PARTS[id]).toContain("Details");
+      expect(suggestRoles(id, [{ id: "a", count: 30 }]).get("a")!.level).toBe("L1");
     }
     const corporate = suggestRoles("corporate", [{ id: "a", count: 30 }, { id: "b", count: 10 }, { id: "c", count: 9 }, { id: "d", count: 8 }, { id: "e", count: 2 }]);
     expect([corporate.get("a"), corporate.get("b"), corporate.get("e")]).toEqual([{ label: "Host", level: "L1" }, { label: "Key person", level: "L2" }, { label: "Attendee", level: "L3" }]);

@@ -37,7 +37,7 @@ import type { ImagePart } from "@vivahlens/llm";
 import { judgeFrames, labelSegments, proposeFrameSettings, proposeStyle, qualityVerdict } from "@vivahlens/llm";
 import { analyzePhoto, findXmpPacket, insertXmpPacket, RAW_EXTENSIONS, scanFolder } from "@vivahlens/ingest";
 import { writeGallery, type GalleryOptions } from "./gallery.js";
-import { afterThumbFile, counts, delivered, editedDir, faceFile, forLightroomDir, JobSaver, log, previewFile, referenceFile, smallFile, STAGES, thumbFile, timeOf, workingName, type Job, type Photo, type PhotoKind, type StageId } from "./job.js";
+import { afterThumbFile, counts, editedDir, faceFile, forLightroomDir, JobSaver, log, previewFile, referenceFile, smallFile, STAGES, thumbFile, timeOf, workingName, type Job, type Photo, type PhotoKind, type StageId } from "./job.js";
 import { COLLECTION_PREFIX, type Services } from "./services.js";
 import type { WorkerPool } from "./workers/pool.js";
 

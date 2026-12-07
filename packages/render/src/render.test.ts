@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { RecipeAdjustmentsSchema, type EditRecipe, type RecipeAdjustments } from "@vivahlens/core";
+import type { EditRecipe, RecipeAdjustments } from "@vivahlens/core";
 import { boxBlur, gaussianBlur } from "./blur.js";
 import { illuminantRgb, type Rgba } from "./color.js";
 import { cropGeometry, parseAspect } from "./geometry.js";
-import { renderRecipe, RENDER_FIELDS, unrenderedFields } from "./render.js";
+import { renderRecipe } from "./render.js";
 import { buildCurveLut, buildToneLut } from "./tone.js";
 
 const recipe = (adjustments: RecipeAdjustments): EditRecipe => ({ version: "1.0", assetType: "photo", adjustments });
@@ -61,12 +61,6 @@ describe("renderRecipe basics", () => {
   it("renders the same pixels every time", () => {
     const r = recipe({ exposure: 0.3, clarity: 20, grain: { amount: 30 }, vignette: { amount: -30 }, sharpening: { amount: 40 } });
     expect(renderRecipe(ramp, r).data).toEqual(renderRecipe(ramp, r).data);
-  });
-
-  it("accounts for every recipe field: each is drawn, and the schema's fields are all known", () => {
-    const photoFields = Object.keys(RecipeAdjustmentsSchema.shape);
-    expect([...photoFields].sort()).toEqual([...RENDER_FIELDS].sort());
-    expect(unrenderedFields({ version: "1.0", assetType: "photo", adjustments: { exposure: 1 } })).toEqual([]);
   });
 });
 

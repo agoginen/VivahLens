@@ -40,7 +40,7 @@ const MAX_PART = 200 * 1024 * 1024;
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** Lightroom ids are 32 lowercase hex characters, made by the client. */
-export const newAssetId = (): string => randomBytes(16).toString("hex");
+const newAssetId = (): string => randomBytes(16).toString("hex");
 
 export class LightroomClient {
   private readonly base: string;

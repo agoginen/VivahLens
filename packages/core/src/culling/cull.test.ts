@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { GrayImage } from "../types.js";
-import { cullBatch, cullFromMetrics, cullMetrics, groupBursts } from "./cull.js";
+import { cullFromMetrics, cullMetrics, groupBursts, type CullOptions } from "./cull.js";
 import { clippedShare } from "./metrics.js";
 
 const SIZE = 72;
+
+/** Culls frames straight from their pictures: measure each, then decide. Capture times, when given, bound what can be a burst. */
+const cullBatch = (items: readonly { id: string; image: GrayImage; time?: number }[], opts: CullOptions = {}) =>
+  cullFromMetrics(items.map((item) => cullMetrics(item.id, item.image, item.time)), opts);
 
 /** Deterministic noise in [-1, 1). */
 const prng = (seed: number) => () => {

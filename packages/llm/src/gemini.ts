@@ -54,8 +54,8 @@ export interface GeminiUsage {
   cutOffs: number;
 }
 
-export const DEFAULT_MODEL = "gemini-3.5-flash-lite";
-export const DEFAULT_FALLBACKS = ["gemini-3.1-flash-lite", "gemini-flash-lite-latest", "gemini-flash-latest"];
+const DEFAULT_MODEL = "gemini-3.5-flash-lite";
+const DEFAULT_FALLBACKS = ["gemini-3.1-flash-lite", "gemini-flash-lite-latest", "gemini-flash-latest"];
 const BASE = "https://generativelanguage.googleapis.com/v1beta";
 const MAX_ATTEMPTS = 5;
 

@@ -15,67 +15,6 @@ export type VipLevel = "L1" | "L2" | "L3" | "guest";
 
 export const VIP_LEVELS: readonly VipLevel[] = ["L1", "L2", "L3", "guest"];
 
-export const VIP_RULES: Record<VipLevel, string> = {
-  L1: "Every good frame kept and edited first.",
-  L2: "Strong coverage: most good frames kept.",
-  L3: "Best frames only.",
-  guest: "Kept only when the frame is strong.",
-};
-
-/** Roles an event usually has, most photographed first, with the level each starts at. The person can rename and change any. */
-export const EVENT_ROLES: Record<EventType, { label: string; level: VipLevel }[]> = {
-  wedding: [
-    { label: "Bride", level: "L1" },
-    { label: "Groom", level: "L1" },
-    { label: "Bride's mother", level: "L2" },
-    { label: "Bride's father", level: "L2" },
-    { label: "Groom's mother", level: "L2" },
-    { label: "Groom's father", level: "L2" },
-    { label: "Bride's sister", level: "L2" },
-    { label: "Cousins", level: "L3" },
-    { label: "Close friends", level: "L3" },
-  ],
-  engagement: [
-    { label: "Bride-to-be", level: "L1" },
-    { label: "Groom-to-be", level: "L1" },
-    { label: "Family", level: "L2" },
-    { label: "Close friends", level: "L3" },
-  ],
-  reception: [
-    { label: "Bride", level: "L1" },
-    { label: "Groom", level: "L1" },
-    { label: "Parents", level: "L2" },
-    { label: "Family", level: "L2" },
-    { label: "Close friends", level: "L3" },
-  ],
-  anniversary: [
-    { label: "Wife", level: "L1" },
-    { label: "Husband", level: "L1" },
-    { label: "Children", level: "L2" },
-    { label: "Grandchildren", level: "L2" },
-    { label: "Close friends", level: "L3" },
-  ],
-  birthday: [
-    { label: "Birthday person", level: "L1" },
-    { label: "Mother", level: "L2" },
-    { label: "Father", level: "L2" },
-    { label: "Siblings", level: "L2" },
-    { label: "Grandparents", level: "L2" },
-    { label: "Close friends", level: "L3" },
-  ],
-  corporate: [
-    { label: "Host", level: "L1" },
-    { label: "Speaker", level: "L2" },
-    { label: "Organisers", level: "L2" },
-    { label: "Attendees", level: "L3" },
-  ],
-  other: [
-    { label: "Main person", level: "L1" },
-    { label: "Family", level: "L2" },
-    { label: "Friends", level: "L3" },
-  ],
-};
-
 /** The parts of the day an event usually has, for labelling the timeline. */
 export const EVENT_PARTS: Record<EventType, string[]> = {
   wedding: ["Haldi", "Mehendi", "Sangeet", "Baraat", "Pheras", "Reception", "Portraits", "Details"],
@@ -86,11 +25,6 @@ export const EVENT_PARTS: Record<EventType, string[]> = {
   corporate: ["Registration", "Keynote", "Sessions", "Networking", "Awards", "Portraits", "Details"],
   other: ["Arrivals", "Main event", "Portraits", "Details"],
 };
-
-/** The default name and level for the n-th most photographed person (0-based) at an event. */
-export function defaultRole(event: EventType, rank: number): { label: string; level: VipLevel } {
-  return EVENT_ROLES[event][rank] ?? { label: `Person ${rank + 1}`, level: "guest" };
-}
 
 /** What the faces said about a person, for suggesting a role without calling a child "Mother". */
 export interface PersonFacts {

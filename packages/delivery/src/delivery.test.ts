@@ -5,14 +5,14 @@ import { crc32, deflateSync } from "node:zlib";
 import jpeg from "jpeg-js";
 import { readExif } from "@vivahlens/ingest";
 import { afterAll, describe, expect, it } from "vitest";
-import { injectCredit, readCredit } from "./credit.js";
+import { injectCredit } from "./credit.js";
 import { applyWatermark, finishFile, finishJpeg, loadWatermark } from "./finishExport.js";
 import { scrubGps } from "./gps.js";
-import { injectIptc, readIptc } from "./iptc.js";
+import { readIptc } from "./iptc.js";
 import { isIccSegment, jpegSize, parseJpeg } from "./jpegSegments.js";
 import { decodePng } from "./png.js";
 import { freshXmp, isXmpSegment, scrubXmpGps, setXmpCredit } from "./xmp.js";
-import { app, contains, exifApp, GPS_MARKER, ifd0, OTHER_MARKER, scanHex, solidJpeg, tiffWithGps, withSegments, xmpApp, xmpOf } from "./testing/fixtures.js";
+import { app, contains, exifApp, GPS_MARKER, ifd0, OTHER_MARKER, readCredit, scanHex, solidJpeg, tiffWithGps, withSegments, xmpApp, xmpOf } from "./testing/fixtures.js";
 import { writeZip } from "./zip.js";
 
 // ---------- helpers ----------
@@ -204,32 +204,21 @@ describe("scrubGps", () => {
 
 // ---------- IPTC ----------
 
-describe("injectIptc", () => {
+describe("the IPTC block written with a credit", () => {
   const base = solidJpeg(16, 16, [10, 200, 90]);
 
-  it("writes copyright and creator (UTF-8), replaces them on a second call, and leaves the pixels alone", () => {
-    const once = injectIptc(base, { copyright: "© 2026 Ananya Rao Photography", creator: "Ananya Rao" });
-    expect(readIptc(once)).toEqual({ copyright: "© 2026 Ananya Rao Photography", creator: "Ananya Rao" });
-    expect(scanHex(once)).toBe(scanHex(base));
-    expect(() => jpeg.decode(Buffer.from(once))).not.toThrow();
-
-    const twice = injectIptc(once, { copyright: "© 2027 अनन्या राव" });
-    expect(readIptc(twice)).toEqual({ copyright: "© 2027 अनन्या राव" });
-    expect(parseJpeg(twice)!.headers.filter((h) => h.marker === 0xed)).toHaveLength(1);
-  });
-
-  it("keeps Exif first, respects IPTC length limits without splitting characters, and does nothing without fields", () => {
+  it("comes after Exif, keeps within the IIM length limits without splitting characters, and leaves the pixels alone", () => {
     const exif = withSegments(base, [exifApp(tiffWithGps(true))]);
-    const out = injectIptc(exif, { creator: "é".repeat(40), copyright: "x".repeat(300) });
+    const out = injectCredit(exif, { creator: "é".repeat(40), copyright: "x".repeat(300) });
     const markers = parseJpeg(out)!.headers.map((h) => h.marker);
     expect(markers.indexOf(0xe1)).toBeLessThan(markers.indexOf(0xed));
+    expect(markers.filter((m) => m === 0xed)).toHaveLength(1);
     const fields = readIptc(out);
     expect(Buffer.byteLength(fields.creator!)).toBeLessThanOrEqual(32);
     expect(fields.creator).toBe("é".repeat(16));
     expect(fields.copyright).toHaveLength(128);
-
-    expect(injectIptc(base, {})).toBe(base);
-    expect(injectIptc(Buffer.from("junk"), { creator: "x" })).toEqual(Buffer.from("junk"));
+    expect(scanHex(out)).toBe(scanHex(base));
+    expect(() => jpeg.decode(Buffer.from(out))).not.toThrow();
     expect(readIptc(base)).toEqual({});
   });
 });

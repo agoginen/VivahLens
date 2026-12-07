@@ -36,7 +36,7 @@ export interface Finished {
   faceL?: number;
 }
 
-export type WorkerReply = { id: number; ok: true; result: unknown } | { id: number; ok: false; code: string; message: string };
+type WorkerReply = { id: number; ok: true; result: unknown } | { id: number; ok: false; code: string; message: string };
 
 const THUMB_EDGE = 1024;
 const SMALL_EDGE = 512;
