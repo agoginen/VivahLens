@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { HSL_COLORS, RecipeAdjustmentsSchema, type RecipeAdjustments } from "@vivahlens/core";
+import { FRAME_SUBJECTS, HSL_COLORS, RecipeAdjustmentsSchema, type FrameSubject, type RecipeAdjustments } from "@vivahlens/core";
 import type { GeminiClient, ImagePart, JsonSchema } from "./gemini.js";
 
 // The judgement calls the pipeline makes, each as one schema-bound request. Thumbnails only; originals never go anywhere.
@@ -26,6 +26,8 @@ export interface FrameJudgement {
   technicalIssue?: string;
   /** The frame is clearly unusable for a client: badly blurred subject, severely under/over exposed, accidental shot. */
   unusable: boolean;
+  /** What the frame is of: people, or one of the kinds of frame an album needs that has nobody in it. */
+  subject: FrameSubject;
 }
 
 // The model scores 0–100 in whole numbers; the pipeline works in 0–1.
@@ -38,6 +40,7 @@ const FrameJudgementSchema = z.object({
   composition: score,
   technicalIssue: z.string().nullable().optional(),
   unusable: z.boolean(),
+  subject: z.enum(FRAME_SUBJECTS).optional().default("people"),
 });
 const JudgeReplySchema = z.object({ frames: z.array(FrameJudgementSchema), keep: z.array(z.object({ group: z.string(), frame: z.string() })) });
 
@@ -50,14 +53,15 @@ const JUDGE_SCHEMA: JsonSchema = {
         type: "OBJECT",
         properties: {
           id: str("The frame id exactly as given"),
+          subject: { type: "STRING", enum: [...FRAME_SUBJECTS], description: "people: anyone is the subject; detail: rings, jewellery, outfits, food, décor close-ups; venue: rooms, stage, mandap, wide scenes with nobody as the subject; document: invitations, signs, menus; other" },
           sharpSubject: int("0 soft to 100 crisp, judged on the main subject (faces first), not the background"),
           eyesOpen: int("0 shut to 100 open for the main people; 100 if no eyes are visible"),
-          expression: int("0 awkward (mid-blink, mid-word, grimace) to 100 flattering"),
+          expression: int("0 awkward (mid-blink, mid-word, grimace) to 100 flattering; 100 when there are no people"),
           composition: int("0 to 100"),
           technicalIssue: { type: "STRING", nullable: true, description: "Short technical problem if any (motion blur, missed focus, badly under/over exposed, obstructed, accidental), else null" },
           unusable: { type: "BOOLEAN", description: "true only when the frame is clearly unusable for a paying client" },
         },
-        required: ["id", "sharpSubject", "eyesOpen", "expression", "composition", "unusable"],
+        required: ["id", "subject", "sharpSubject", "eyesOpen", "expression", "composition", "unusable"],
       },
     },
     keep: {
@@ -75,7 +79,7 @@ const JUDGE_SCHEMA: JsonSchema = {
  */
 export async function judgeFrames(llm: GeminiClient, args: { eventType: string; frames: { id: string; image: ImagePart }[]; groups: { id: string; frames: string[] }[] }): Promise<{ frames: FrameJudgement[]; keep: Map<string, string> }> {
   const parts: (string | ImagePart)[] = [
-    `You are a professional ${args.eventType} photographer culling a shoot. Judge each frame below. A frame is "unusable" only when a client could not be given it at all. Prefer open eyes, flattering expressions and a sharp main subject; shallow depth of field with a soft background is normal and NOT a problem.`,
+    `You are a professional ${args.eventType} photographer culling a shoot. Judge each frame below. A frame is "unusable" only when a client could not be given it at all. Prefer open eyes, flattering expressions and a sharp main subject; shallow depth of field with a soft background is normal and NOT a problem. Say what each frame is of: an album needs its details, venue and documents as much as its people, so judge those on sharpness and composition alone.`,
   ];
   for (const f of args.frames) parts.push(`Frame ${f.id}:`, f.image);
   if (args.groups.length) {
@@ -230,6 +234,8 @@ export async function proposeFrameSettings(llm: GeminiClient, args: { frame: Ima
       notes: str("one short line"),
     },
     required: ["exposure", "whiteBalanceShift"],
+    // Numbers first, prose last: a runaway tail can only eat the notes.
+    propertyOrdering: ["exposure", "whiteBalanceShift", "highlights", "shadows", "whites", "blacks", "contrast", "notes"],
   };
   const reply = await llm.json({ parts, schema, validate: (v) => (v && typeof v === "object" ? (v as Record<string, unknown>) : {}), maxOutputTokens: 1024 });
   const shift = (reply.whiteBalanceShift ?? {}) as Record<string, unknown>;

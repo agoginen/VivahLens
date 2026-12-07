@@ -9,8 +9,8 @@ import { RekognitionClient } from "@vivahlens/rekognition";
 import { loadJob, workingName } from "./job.js";
 import { defaultOutput, startServer, type RunningServer } from "./server.js";
 
-/** A JPEG with a brightness ramp (left to right, reversed, or split half and half so its hash differs) plus fine noise (sharp) or none (blurry), tinted by `tint`. */
-function photo(opts: { noise: number; seed?: number; tint?: [number, number, number]; size?: number; reverse?: boolean; split?: boolean }): Buffer {
+/** A JPEG with a brightness ramp (left to right, reversed, top to bottom, or split half and half so its hash differs) plus fine noise (sharp) or none (blurry), tinted by `tint`. */
+function photo(opts: { noise: number; seed?: number; tint?: [number, number, number]; size?: number; reverse?: boolean; split?: boolean; vertical?: boolean }): Buffer {
   const size = opts.size ?? 256;
   let seed = opts.seed ?? 1;
   const rand = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 31 - 1);
@@ -19,7 +19,8 @@ function photo(opts: { noise: number; seed?: number; tint?: [number, number, num
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const reversed = opts.split ? y >= size / 2 : opts.reverse;
-      const ramp = 40 + ((reversed ? size - 1 - x : x) / (size - 1)) * 170;
+      const along = opts.vertical ? y : x;
+      const ramp = 40 + ((reversed ? size - 1 - along : along) / (size - 1)) * 170;
       const n = rand() * opts.noise;
       const i = (y * size + x) * 4;
       data[i] = Math.max(0, Math.min(255, (ramp + n) * tr));
@@ -31,7 +32,7 @@ function photo(opts: { noise: number; seed?: number; tint?: [number, number, num
   return Buffer.from(jpeg.encode({ data, width: size, height: size }, 92).data);
 }
 
-/** A scripted Rekognition: one face per photo; CAM-A photos share one person, CAM-B photos another. */
+/** A scripted Rekognition: one face per photo except the rings frame; CAM-A photos share one person, CAM-B photos another. */
 function fakeRekognition() {
   const calls: string[] = [];
   const indexed = new Set<string>();
@@ -41,12 +42,14 @@ function fakeRekognition() {
     calls.push(target);
     const json = (v: unknown) => new Response(JSON.stringify(v), { status: 200 });
     if (target === "IndexFaces") {
+      // p4 is the rings close-up: nobody in it.
+      if (/p0?4$/.test(body.ExternalImageId!)) return json({ FaceRecords: [] });
       const faceId = `face-${body.ExternalImageId}`;
       indexed.add(faceId);
-      return json({ FaceRecords: [{ Face: { FaceId: faceId, ExternalImageId: body.ExternalImageId }, FaceDetail: { BoundingBox: { Left: 0.3, Top: 0.2, Width: 0.2, Height: 0.3 }, Confidence: 99.9, EyesOpen: { Value: true, Confidence: 98 }, Quality: { Brightness: 60, Sharpness: 70 }, Pose: { Yaw: 3 } } }] });
+      return json({ FaceRecords: [{ Face: { FaceId: faceId, ExternalImageId: body.ExternalImageId }, FaceDetail: { BoundingBox: { Left: 0.3, Top: 0.2, Width: 0.2, Height: 0.3 }, Confidence: 99.9, EyesOpen: { Value: true, Confidence: 98 }, Quality: { Brightness: 60, Sharpness: 70 }, Pose: { Yaw: 3 }, AgeRange: { Low: 24, High: 32 }, Gender: { Value: /p0?[123]$/.test(body.ExternalImageId!) ? "Female" : "Male", Confidence: 99 } } }] });
     }
     if (target === "SearchFaces") {
-      // The same camera group means the same person in this test dump (p1–p3 are CAM-A, p4–p5 CAM-B).
+      // The same camera group means the same person in this test dump (p1–p3 are CAM-A, p5–p6 CAM-B).
       const who = (faceId: string) => (/p0?[123]$/.test(faceId) ? "A" : "B");
       const matches = [...indexed].filter((f) => f !== body.FaceId && who(f) === who(body.FaceId!)).map((f) => ({ Similarity: 97, Face: { FaceId: f } }));
       return json({ FaceMatches: matches });
@@ -69,10 +72,10 @@ function fakeGemini() {
       kinds.push("judge");
       const ids = [...text.matchAll(/Frame (p\d+):/g)].map((m) => m[1]!);
       const groups = [...text.matchAll(/Group (g\d+): ([^\n]+)/g)].map((m) => ({ group: m[1]!, frame: m[2]!.split(", ")[0]! }));
-      // A flat, noiseless frame compresses to a much smaller JPEG: that is the "blurry" one.
+      // A flat, noiseless frame compresses to a much smaller JPEG: that is the "blurry" one. The frame with no face is the rings.
       const frames = ids.map((id, i) => {
         const blurry = images[i]!.inlineData.data.length < 6000;
-        return { id, sharpSubject: blurry ? 10 : 90, eyesOpen: 100, expression: 80, composition: 70, technicalIssue: blurry ? "missed focus" : null, unusable: blurry };
+        return { id, subject: /p0?4$/.test(id) ? "detail" : "people", sharpSubject: blurry ? 10 : 90, eyesOpen: 100, expression: 80, composition: 70, technicalIssue: blurry ? "missed focus" : null, unusable: blurry };
       });
       answer = { frames, keep: groups };
     } else if (text.includes("Name each part")) {
@@ -135,6 +138,8 @@ beforeAll(async () => {
   writeFileSync(path.join(dump, "CAM-A", "a1.jpg"), photo({ noise: 50, seed: 1 }));
   writeFileSync(path.join(dump, "CAM-A", "a2.jpg"), photo({ noise: 50, seed: 2, reverse: true }));
   writeFileSync(path.join(dump, "CAM-A", "a3-blurry.jpg"), photo({ noise: 0 }));
+  // A rings close-up: sharp, nobody in it. Must never be cut for "not being a VIP".
+  writeFileSync(path.join(dump, "CAM-A", "rings.jpg"), photo({ noise: 70, seed: 7, vertical: true, tint: [1, 0.9, 0.8] }));
   writeFileSync(path.join(dump, "CAM-B", "b1.jpg"), photo({ noise: 90, seed: 3, tint: [0.8, 0.85, 1], split: true }));
   writeFileSync(path.join(dump, "CAM-B", "b1-burst.jpg"), photo({ noise: 60, seed: 4, tint: [0.8, 0.85, 1], split: true }));
   writeFileSync(path.join(dump, "notes.txt"), "ignored");
@@ -174,10 +179,10 @@ describe("the five steps through the server", () => {
     expect(created.body.job.output).toBe(defaultOutput(dump));
     await until(async () => (await api("GET", "/api/state")).body.job.phase === "scanned", "the scan", 90_000);
     let s = (await api("GET", "/api/state")).body;
-    expect(s.job.counts.raw).toBe(5);
+    expect(s.job.counts.raw).toBe(6);
     expect(s.job.failure).toBeUndefined();
     expect(s.job.faces).toMatchObject({ available: true, detected: 5 });
-    expect(rek.calls.filter((c) => c === "IndexFaces")).toHaveLength(5);
+    expect(rek.calls.filter((c) => c === "IndexFaces")).toHaveLength(6);
     expect(rek.calls.filter((c) => c === "SearchFaces")).toHaveLength(5);
 
     // Step 2: two people, the most photographed first with the event's roles; each photo knows who is in it.
@@ -217,9 +222,12 @@ describe("the five steps through the server", () => {
     const burst = [byName["CAM-B/b1.jpg"], byName["CAM-B/b1-burst.jpg"]];
     expect(burst.map((p) => p.state).sort()).toEqual(["awaiting-export", "cut"]);
     expect(burst.find((p) => p.state === "cut")).toMatchObject({ cutReason: "duplicate", keptInstead: burst.find((p) => p.state === "awaiting-export").id });
+    // Nobody is in the rings frame: it is a detail, kept whatever the VIP ratios say, never a "guest".
+    expect(byName["CAM-A/rings.jpg"]).toMatchObject({ state: "awaiting-export", kind: "details" });
+    expect(byName["CAM-A/a1.jpg"].kind).toBe("people");
     const waiting = after.filter((p) => p.state === "awaiting-export");
-    expect(waiting).toHaveLength(3);
-    expect(s.job.counts).toMatchObject({ raw: 5, cut: 2, awaiting: 3, edited: 0 });
+    expect(waiting).toHaveLength(4);
+    expect(s.job.counts).toMatchObject({ raw: 6, cut: 2, awaiting: 4, edited: 0 });
     expect(s.job.segments[0].label).toMatch(/^Pheras · /);
     for (const p of waiting) {
       expect(p.recipeSource).toBe("llm");
@@ -237,7 +245,7 @@ describe("the five steps through the server", () => {
     expect(burst.find((p) => p.state === "awaiting-export").level).toBe("L2");
     expect(llm.kinds.filter((k) => k === "judge").length).toBeGreaterThan(0);
     expect(llm.kinds).toContain("segments");
-    expect(llm.kinds.filter((k) => k === "frame")).toHaveLength(3);
+    expect(llm.kinds.filter((k) => k === "frame")).toHaveLength(4);
     const preview = await fetch(`${base}/api/after/${waiting[0].id}?t=${token}`);
     expect(preview.headers.get("content-type")).toBe("image/jpeg");
 
@@ -247,29 +255,47 @@ describe("the five steps through the server", () => {
     for (const name of readdirSync(path.join(s.job.output, "for-lightroom")).filter((n) => n.endsWith(".jpg"))) copyFileSync(path.join(s.job.output, "for-lightroom", name), path.join(editedDir, name));
     writeFileSync(path.join(editedDir, "stray.jpg"), photo({ noise: 10, size: 64 }));
     const scanned = await api("POST", "/api/scan-edited", {});
-    expect(scanned.body).toMatchObject({ matched: 3, unmatched: ["stray.jpg"] });
+    expect(scanned.body).toMatchObject({ matched: 4, unmatched: ["stray.jpg"] });
     s = scanned.body.state;
-    expect(s.job.counts).toMatchObject({ edited: 3, awaiting: 0 });
+    expect(s.job.counts).toMatchObject({ edited: 4, awaiting: 0, details: 1, delivered: 0 });
+    expect(s.job.counts.byLevel).toEqual({ L1: 2, L2: 1, L3: 0, guest: 0 });
     const delivered = (await api("GET", "/api/photos")).body.photos.filter((p: any) => p.state === "edited") as any[];
     for (const p of delivered) {
       expect(p.engine).toBe("sidecar");
       expect(p.qc).toMatchObject({ ok: true, styleMatch: 82 });
       expect(p.after).toBe(true);
     }
-    expect(llm.kinds.filter((k) => k === "qc")).toHaveLength(3);
+    expect(llm.kinds.filter((k) => k === "qc")).toHaveLength(4);
     expect(existsSync(path.join(s.job.output, "gallery", "index.html"))).toBe(true);
     const full = await fetch(`${base}/api/file/${delivered[0].id}?t=${token}`);
     expect(full.headers.get("content-type")).toBe("image/jpeg");
 
-    // Step 5: review tools, the archive, bringing a cut frame back, and reopening the saved job.
+    // Step 5: the client gets only what is approved and not flagged; the gallery shows nothing internal.
+    const galleryData = () => JSON.parse(/<script id="data"[^>]*>([\s\S]*?)<\/script>/.exec(readFileSync(path.join(s.job.output, "gallery", "index.html"), "utf8"))![1]!) as { items: { id: string }[] } & Record<string, unknown>;
+    expect(galleryData().items).toHaveLength(0);
+    expect((await api("POST", "/api/zip", {})).status).toBe(400);
     expect((await api("POST", "/api/approve", { ids: "all" })).status).toBe(200);
     expect((await api("POST", "/api/retouch", { ids: [delivered[0].id], on: true, note: "soften skin" })).status).toBe(200);
     const reviewed = (await api("GET", "/api/photos")).body.photos as any[];
-    expect(reviewed.filter((p) => p.approved)).toHaveLength(3);
-    expect(reviewed.find((p) => p.id === delivered[0].id)).toMatchObject({ retouch: true, retouchNote: "soften skin" });
+    expect(reviewed.filter((p) => p.approved)).toHaveLength(4);
+    expect(reviewed.find((p) => p.id === delivered[0].id)).toMatchObject({ retouch: true, retouchNote: "soften skin", approved: true, delivered: false });
+    expect(reviewed.filter((p) => p.delivered)).toHaveLength(3);
+    expect((await api("GET", "/api/state")).body.job.counts).toMatchObject({ approved: 4, flagged: 1, delivered: 3 });
+    const gallery = galleryData();
+    expect(gallery.items.map((i) => i.id).sort()).toEqual(reviewed.filter((p) => p.delivered).map((p) => p.id).sort());
+    expect(JSON.stringify(gallery)).not.toMatch(/before|"level"|guest|raw|style/);
+    for (const it of gallery.items) expect(existsSync(path.join(s.job.output, "gallery", "photos", `${it.id}.jpg`))).toBe(true);
+    expect(existsSync(path.join(s.job.output, "gallery", "photos", `${delivered[0].id}.jpg`))).toBe(false);
     const zip = await api("POST", "/api/zip", {});
     expect(zip.body.entries).toBe(3);
     expect(existsSync(zip.body.archives[0])).toBe(true);
+
+    // Rejecting in review sets the frame aside, out of the gallery, recoverable.
+    const ringsId = byName["CAM-A/rings.jpg"].id as string;
+    expect((await api("POST", "/api/reject", { ids: [ringsId] })).status).toBe(200);
+    expect((await api("GET", "/api/photos")).body.photos.find((p: any) => p.id === ringsId)).toMatchObject({ state: "cut", cutReason: "rejected", approved: false });
+    expect(galleryData().items.map((i) => i.id)).not.toContain(ringsId);
+    expect(existsSync(path.join(s.job.output, "gallery", "photos", `${ringsId}.jpg`))).toBe(false);
 
     const blurryId = byName["CAM-A/a3-blurry.jpg"].id as string;
     expect(blurryId).toBe(cutSoonId);
@@ -283,8 +309,20 @@ describe("the five steps through the server", () => {
     expect(saved?.phase).toBe("done");
     expect(saved?.photos.filter((p) => p.state === "edited")).toHaveLength(3);
     expect(saved?.costs.rekognitionCalls).toBeGreaterThan(0);
+    // Spend is the job's own: a second job in the same process starts at zero, and reopening keeps the saved figures.
+    const spent = saved!.costs;
     expect((await api("POST", "/api/reset", {})).body.job).toBeNull();
     expect(rek.calls).toContain("DeleteCollection");
-    expect((await api("POST", "/api/job/open", { output: s.job.output })).body.job.counts.edited).toBe(3);
+    const reopened = await api("POST", "/api/job/open", { output: s.job.output });
+    expect(reopened.body.job.counts.edited).toBe(3);
+    expect(reopened.body.job.costs).toEqual(spent);
+    const second = await api("POST", "/api/job", { eventType: "wedding", input: dump, output: path.join(root, "second") });
+    expect(second.body.job.costs).toEqual({ rekognitionCalls: 0, llmCalls: 0, llmInputTokens: 0, llmOutputTokens: 0, imagenPhotos: 0, adobePhotos: 0 });
+    await until(async () => (await api("GET", "/api/state")).body.job.phase === "scanned", "the second scan", 90_000);
+    const secondCosts = (await api("GET", "/api/state")).body.job.costs;
+    // The same dump, the same work: the same spend, not the first job's plus this one's.
+    expect(secondCosts.rekognitionCalls).toBe(spent.rekognitionCalls);
+    expect(secondCosts.llmCalls).toBe(0);
+    await api("POST", "/api/reset", {});
   }, 240_000);
 });

@@ -17,14 +17,14 @@ const LEVELS = [
   ["guest", "Guest", "Kept only when the frame is strong."],
 ];
 const STAGES = [
-  ["ingest", "Ingest", "Merge every camera, time-sync, read metadata, find faces"],
+  ["ingest", "Ingest", "Merge every camera, line up their clocks, read metadata, find faces"],
   ["cull", "Cull", "Bursts, blur, eyes shut, unusable frames"],
-  ["rank", "Rank by VIP level", "Who matters decides what is kept"],
+  ["rank", "Rank by VIP level", "Who matters decides what is kept; details are always kept"],
   ["edit", "Edit to your style", "Every frame finished to the look you taught"],
   ["qc", "Quality check", "Skin, exposure, style match"],
-  ["deliver", "Deliver", "Full-res export and client gallery"],
+  ["deliver", "Deliver", "Full-res export and client gallery of what you approve"],
 ];
-const CUT_REASONS = { blurry: "Blurry", duplicate: "Duplicate burst", "closed-eyes": "Eyes shut", "not-selected": "Not selected for this VIP level", quality: "Unusable" };
+const CUT_REASONS = { blurry: "Blurry", duplicate: "Duplicate burst", "closed-eyes": "Eyes shut", "not-selected": "Not selected for this VIP level", quality: "Unusable", rejected: "Rejected in review" };
 const SERVICES = [
   ["aws", "Faces", "Amazon Rekognition: faces, eyes, who-is-who (thumbnails only)"],
   ["llm", "Judgement", "Gemini: culling, parts of the day, develop settings, quality check (thumbnails only)"],
@@ -279,7 +279,7 @@ function drawStep1() {
       h("li", {}, "Originals leave only if you choose Imagen or Adobe as the engine in step 4, and only the selected frames."),
     ),
     h("h3", { class: "mt14" }, "Cost"),
-    h("p", {}, "Faces about $1 and judgement well under $1 per 1,000 photos; Imagen is priced per photo by your plan; Adobe is included in a Lightroom subscription. Step 4 shows the estimate before you start."),
+    h("p", {}, "Faces about $4–5 per 1,000 photos (one call per photo plus one per clear face) and judgement well under $1 per 1,000; Imagen is priced per photo by your plan; Adobe is included in a Lightroom subscription. Step 4 shows the estimate before you start."),
   );
   return h("div", { class: "layout" }, main, aside);
 }
@@ -591,15 +591,16 @@ function tile(p, opts) {
   const src = opts.after && hasAfter ? `/api/after/${p.id}` : `/api/thumb/${p.id}`;
   const selected = view.selected.has(p.id);
   const level = p.level ?? "guest";
+  const detail = p.kind === "details";
   return h(
     "li",
     { class: selected ? "tile selected" : "tile", "data-id": p.id },
     h("img", { src: withToken(src), alt: p.name, loading: "lazy", onclick: () => (opts.select ? toggleSelect(p.id) : openDetail(p)) }),
-    h("span", { class: `badge ${level}` }, level === "guest" ? "Guest" : level),
+    h("span", { class: `badge ${detail ? "detail" : level}`, title: detail ? "Nobody in this frame: details, décor, venue or documents are always kept" : p.kind === "strangers" ? "Faces, but nobody you marked" : "" }, detail ? "Detail" : level === "guest" ? "Guest" : level),
     h(
       "span",
       { class: "flags" },
-      p.approved ? h("span", { class: "flag ok", title: "Approved" }, "✓") : null,
+      p.delivered ? h("span", { class: "flag ok", title: "Approved and in the client gallery" }, "✓") : p.approved ? h("span", { class: "flag ok", title: p.state === "edited" ? "Approved, but flagged for retouch: not in the gallery until the flag is cleared" : "Approved: goes to the client once Lightroom's export is in" }, "✓") : null,
       p.retouch ? h("span", { class: "flag warn", title: (p.qc?.flags ?? []).join(", ") || p.retouchNote || "Flagged for retouch" }, "Retouch") : null,
       p.state === "awaiting-export" && opts.after ? h("span", { class: "flag", title: "A local preview of the proposed settings; Lightroom's export replaces it" }, "Preview") : null,
       p.restored ? h("span", { class: "flag", title: "Brought back after the cull" }, "Restored") : null,
@@ -617,42 +618,61 @@ function toggleSelect(/** @type {string} */ id) {
 
 // ---------- Step 5: delivered ----------
 
+const galleryForm = { open: false, studioName: "", watermark: "", position: "bottom-right", loaded: false };
+
 function drawStep5() {
   const job = state.job;
   const c = job.counts;
-  const minutes = job.deliveredAt && job.createdAt ? Math.max(1, Math.round((job.deliveredAt - job.createdAt) / 60000)) : null;
   const edited = photos.filter((p) => p.state === "edited").sort((a, b) => (a.capturedAt ?? 0) - (b.capturedAt ?? 0));
   const awaiting = photos.filter((p) => p.state === "awaiting-export").sort((a, b) => (a.capturedAt ?? 0) - (b.capturedAt ?? 0));
   const cut = photos.filter((p) => p.state === "cut");
-  const list = view.filter === "all" ? edited : view.filter === "flagged" ? edited.filter((p) => p.retouch) : view.filter === "cut" ? cut : view.filter === "awaiting" ? awaiting : edited.filter((p) => (p.level ?? "guest") === view.filter);
+  const byLevel = (/** @type {string} */ level) => edited.filter((p) => p.kind !== "details" && (p.level ?? "guest") === level);
+  const list =
+    view.filter === "all" ? edited
+    : view.filter === "flagged" ? edited.filter((p) => p.retouch)
+    : view.filter === "unapproved" ? edited.filter((p) => !p.approved)
+    : view.filter === "details" ? edited.filter((p) => p.kind === "details")
+    : view.filter === "cut" ? cut
+    : view.filter === "awaiting" ? awaiting
+    : byLevel(view.filter);
   const filters = [
-    ["all", `All · ${c.edited}`],
+    ["all", `All finished · ${c.edited}`],
     ["L1", `L1 · ${c.byLevel.L1}`],
     ["L2", `L2 · ${c.byLevel.L2}`],
     ["L3", `L3 · ${c.byLevel.L3}`],
     ["guest", `Guests · ${c.byLevel.guest}`],
+    ["details", `Details · ${c.details}`],
+    ["unapproved", `Not yet approved · ${c.edited - c.approved}`],
     ["flagged", `Flagged · ${c.flagged}`],
     ...(c.awaiting ? [["awaiting", `Awaiting Lightroom · ${c.awaiting}`]] : []),
     ["cut", `Cut · ${c.cut}`],
   ];
   const ids = [...view.selected];
+  const lead = c.awaiting && !c.edited
+    ? "Proposed edits are ready; the gallery fills in as Lightroom exports arrive and you approve them."
+    : c.edited
+      ? `${c.delivered} of ${c.edited} finished photo${c.edited === 1 ? "" : "s"} approved for the client${c.awaiting ? `; ${c.awaiting} still waiting for Lightroom` : ""}.`
+      : "Nothing finished yet.";
   const main = h(
     "section",
     { class: "card" },
     h("h2", {}, "Delivered"),
-    h("p", { class: "lead" }, c.awaiting && !c.edited ? "Proposed edits are ready; the gallery fills in as Lightroom exports arrive." : minutes ? `Gallery ready ${minutes} minute${minutes === 1 ? "" : "s"} after upload.` : "Gallery ready."),
+    h("p", { class: "lead" }, lead),
     c.awaiting ? lightroomBox(job) : null,
+    h("p", { class: "notice" }, h("strong", {}, "The client gets what you approve."), " The gallery and the archive hold approved photos that are not flagged for retouch; everything else stays here for you. Reject sets a frame aside (recoverable from Cut)."),
     h(
       "div",
       { class: "toolbar" },
       h("span", { class: "hint" }, "Show"),
       h("div", { class: "choices" }, ["before", "after"].map((m) => h("button", { type: "button", "aria-pressed": String(view.mode === m), onclick: () => { view.mode = m; draw(); } }, m === "before" ? "Before" : "After"))),
       h("span", { class: "spacer" }),
-      h("button", { type: "button", onclick: copyGalleryPath }, "Copy gallery link"),
-      h("button", { type: "button", class: "primary", disabled: state.busy || !c.edited, onclick: downloadZip }, "Download full-res (zip)"),
+      h("button", { type: "button", onclick: () => { galleryForm.open = !galleryForm.open; draw(); } }, galleryForm.open ? "Hide gallery options" : "Gallery options"),
+      h("button", { type: "button", disabled: !c.delivered, title: c.delivered ? "" : "Approve photos first", onclick: () => call("/api/reveal", [{ path: `${job.output}\\gallery` }]) }, "Open gallery folder"),
+      h("button", { type: "button", class: "primary", disabled: state.busy || !c.delivered, title: c.delivered ? "" : "Approve photos first", onclick: downloadZip }, "Download approved (zip)"),
     ),
+    galleryForm.open ? galleryOptions() : null,
     h("nav", { class: "filters" }, filters.map(([id, label]) => h("button", { type: "button", "aria-pressed": String(view.filter === id), onclick: () => { view.filter = id; view.selected.clear(); draw(); } }, label))),
-    view.filter !== "cut" && view.filter !== "awaiting"
+    view.filter !== "cut"
       ? h(
           "div",
           { class: "toolbar" },
@@ -662,9 +682,12 @@ function drawStep5() {
           h("span", { class: "spacer" }),
           view.select ? h("span", { class: "hint" }, `${ids.length} selected`) : null,
           h("button", { type: "button", class: "small", disabled: !ids.length || state.busy, onclick: () => act("/api/approve", { ids, on: true }) }, "Approve selected"),
+          h("button", { type: "button", class: "small", disabled: !ids.length || state.busy, onclick: () => act("/api/approve", { ids, on: false }) }, "Unapprove"),
+          h("button", { type: "button", class: "small danger", disabled: !ids.length || state.busy, onclick: rejectSelected }, "Reject"),
           h("button", { type: "button", class: "small", disabled: !ids.length || state.busy, onclick: flagSelected }, "Flag for retouch"),
           h("button", { type: "button", class: "small", disabled: !ids.length || state.busy, onclick: () => act("/api/retouch", { ids, on: false }) }, "Clear flag"),
-          h("button", { type: "button", class: "small", disabled: !c.edited || state.busy, onclick: () => act("/api/approve", { ids: "all", on: true }) }, "Approve all"),
+          h("button", { type: "button", class: "small", disabled: !(c.edited || c.awaiting) || state.busy, onclick: () => act("/api/approve", { ids: "unflagged", on: true }) }, "Approve all unflagged"),
+          h("button", { type: "button", class: "small", disabled: !(c.edited || c.awaiting) || state.busy, onclick: () => act("/api/approve", { ids: "all", on: true }) }, "Approve all"),
         )
       : null,
     job.zip?.length ? h("p", { class: "notice ok" }, `Archive: ${job.zip.join(", ")}`) : null,
@@ -673,17 +696,42 @@ function drawStep5() {
   const aside = h(
     "aside",
     { class: "card aside" },
-    h("h3", {}, "Delivered, edited in your style"),
-    h("p", {}, h("strong", {}, `${c.edited.toLocaleString()} of ${c.raw.toLocaleString()}`), c.awaiting ? ` (+${c.awaiting} awaiting Lightroom)` : ""),
-    h("h3", { class: "mt12" }, "By VIP level"),
-    h("div", { class: "legend" }, LEVELS.map(([id, label]) => h("div", {}, h("span", { class: "lv" }, label), String(c.byLevel[id] ?? 0)))),
-    h("h3", { class: "mt12" }, "Review"),
-    h("p", {}, `${c.approved} approved · ${c.flagged} flagged for retouch · ${c.failed} failed`),
+    h("h3", {}, "Client gallery"),
+    h("p", {}, h("strong", {}, `${c.delivered.toLocaleString()} delivered`), ` of ${c.edited.toLocaleString()} finished (${c.raw.toLocaleString()} shot)`, c.awaiting ? `; ${c.awaiting} awaiting Lightroom` : ""),
+    h("p", { class: "hint" }, `${c.approved} approved · ${c.flagged} flagged for retouch · ${c.edited - c.approved} not yet approved · ${c.failed} failed`),
+    h("h3", { class: "mt12" }, "Finished, by VIP level"),
+    h("div", { class: "legend" }, [...LEVELS.map(([id, label]) => h("div", {}, h("span", { class: "lv" }, label), String(c.byLevel[id] ?? 0))), h("div", {}, h("span", { class: "lv" }, "Details"), String(c.details ?? 0))]),
     h("h3", { class: "mt12" }, "Files"),
     h("p", { class: "break" }, h("code", {}, job.output)),
-    h("p", {}, "Full-size JPEGs are in ", h("code", {}, "edited\\"), "; the client gallery is ", h("code", {}, "gallery\\index.html"), "."),
+    h("p", {}, "Full-size JPEGs are in ", h("code", {}, "edited\\"), "; the client gallery is ", h("code", {}, "gallery\\index.html"), " — upload or send that folder together with ", h("code", {}, "edited\\"), ". It shows only approved photos, with no levels, counts or unedited frames."),
   );
   return h("div", { class: "layout" }, main, aside);
+}
+
+/** Studio name, watermark and web size for the client gallery; saved for every job. */
+function galleryOptions() {
+  const g = state.settings.gallery ?? {};
+  if (!galleryForm.loaded) {
+    galleryForm.studioName = g.studioName ?? "";
+    galleryForm.watermark = g.watermark?.file ?? "";
+    galleryForm.position = g.watermark?.position ?? "bottom-right";
+    galleryForm.loaded = true;
+  }
+  const save = async () => {
+    const body = { studioName: galleryForm.studioName.trim(), watermark: galleryForm.watermark.trim() ? { file: galleryForm.watermark.trim(), position: galleryForm.position } : null };
+    status("Saving gallery options and writing the gallery again…");
+    const res = await call("/api/gallery/settings", [body]);
+    if (res) status("Gallery options saved; the gallery has been written again.");
+  };
+  return h(
+    "div",
+    { class: "notice" },
+    h("div", { class: "field" }, h("label", {}, "Studio name (gallery title)"), h("input", { type: "text", value: galleryForm.studioName, maxlength: 80, oninput: (/** @type {Event} */ e) => { galleryForm.studioName = /** @type {HTMLInputElement} */ (e.target).value; } })),
+    h("div", { class: "field" }, h("label", {}, "Watermark PNG (optional; transparency is honoured)"), h("input", { type: "text", value: galleryForm.watermark, placeholder: "C:\\Studio\\logo.png", spellcheck: "false", oninput: (/** @type {Event} */ e) => { galleryForm.watermark = /** @type {HTMLInputElement} */ (e.target).value; } })),
+    h("div", { class: "field" }, h("label", {}, "Watermark position"), h("div", { class: "choices" }, ["bottom-right", "bottom-left", "top-right", "top-left", "center"].map((pos) => h("button", { type: "button", "aria-pressed": String(galleryForm.position === pos), onclick: () => { galleryForm.position = pos; draw(); } }, pos.replace("-", " "))))),
+    h("p", { class: "hint" }, "Gallery copies are 2048 px on the long edge with location data removed; the full-size files in edited\\ are untouched."),
+    h("div", { class: "row" }, h("button", { type: "button", class: "primary", disabled: state.busy, onclick: save }, "Save and rewrite gallery")),
+  );
 }
 
 async function act(/** @type {string} */ path, /** @type {unknown} */ body) {
@@ -696,28 +744,24 @@ async function act(/** @type {string} */ path, /** @type {unknown} */ body) {
   }
 }
 
+async function rejectSelected() {
+  const n = view.selected.size;
+  if (!confirm(`Set ${n} photo${n === 1 ? "" : "s"} aside? They leave the gallery and the Lightroom hand-off, and can be brought back from Cut.`)) return;
+  await act("/api/reject", { ids: [...view.selected] });
+}
+
 async function flagSelected() {
   const note = prompt("Note for the retoucher (optional):", "") ?? "";
   await act("/api/retouch", { ids: [...view.selected], on: true, ...(note && { note }) });
 }
 
 async function downloadZip() {
-  status("Packing the archive…");
+  status("Packing the archive of approved photos…");
   const res = await call("/api/zip");
   if (res?.archives) {
     status(`Archive written: ${res.archives.join(", ")}`);
     await refreshState();
     draw();
-  }
-}
-
-async function copyGalleryPath() {
-  const file = state.job.galleryFile;
-  try {
-    await navigator.clipboard.writeText(file);
-    status(`Copied: ${file} — send the whole "${state.job.output}" folder to the client; the gallery opens in any browser.`);
-  } catch {
-    status(`Gallery: ${file}`);
   }
 }
 

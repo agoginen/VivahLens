@@ -9,7 +9,11 @@ export interface CullInput {
 }
 
 /** Why a frame was set aside. `cullBatch` produces the first two; the pipeline adds the others from face and VIP checks. */
-export type CullReason = "blurry" | "duplicate" | "closed-eyes" | "not-selected" | "quality";
+export type CullReason = "blurry" | "duplicate" | "closed-eyes" | "not-selected" | "quality" | "rejected";
+
+/** What a frame is of. An album needs its details, venue and documents as much as its people; those have no faces to rank by. */
+export const FRAME_SUBJECTS = ["people", "detail", "venue", "document", "other"] as const;
+export type FrameSubject = (typeof FRAME_SUBJECTS)[number];
 
 export interface CullResult {
   kept: string[];

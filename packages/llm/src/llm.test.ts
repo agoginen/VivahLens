@@ -28,7 +28,7 @@ describe("GeminiClient", () => {
     const c = client(fetchImpl);
     expect(await c.check()).toEqual({ model: "gemini-3.5-flash-lite" });
     expect(sent[0]!.body.generationConfig).toMatchObject({ responseMimeType: "application/json", temperature: 0, thinkingConfig: { thinkingLevel: "minimal" } });
-    expect(c.usage).toEqual({ calls: 1, inputTokens: 1200, outputTokens: 40, imageTokens: 1107 });
+    expect(c.usage).toEqual({ calls: 1, inputTokens: 1200, outputTokens: 40, imageTokens: 1107, cutOffs: 0 });
   });
 
   it("retries rate limits and overload, then falls back to the next model and stays on it", async () => {
@@ -62,7 +62,7 @@ describe("GeminiClient", () => {
     await expect(judgeFrames(c, { eventType: "wedding", frames: [{ id: "p1", image: img() }], groups: [] })).rejects.toThrow(/did not fit/);
   });
 
-  it("breaks a runaway answer by retrying once with some temperature, then gives up", async () => {
+  it("breaks a runaway answer by retrying once with some temperature, then moves to the next model", async () => {
     const runaway = '{"ok": 10.000000000000002E-15000000000000000000000';
     const { fetchImpl, sent } = fakeGemini((_s, n) => (n === 1 ? { answer: runaway, finish: "MAX_TOKENS" } : { answer: { ok: true } }));
     const c = client(fetchImpl);
@@ -70,20 +70,29 @@ describe("GeminiClient", () => {
     expect(sent).toHaveLength(2);
     expect(sent[0]!.body.generationConfig).toMatchObject({ temperature: 0, maxOutputTokens: 256 });
     expect(sent[1]!.body.generationConfig).toMatchObject({ temperature: 0.5, maxOutputTokens: 512 });
+    expect(c.usage.cutOffs).toBe(1);
+
+    // Model A runs away twice; model B answers: the answer comes from B and the client stays on B.
+    const twice = fakeGemini((s) => (s.model === "gemini-3.5-flash-lite" ? { answer: runaway, finish: "MAX_TOKENS" } : { answer: { ok: true } }));
+    const d = client(twice.fetchImpl);
+    await d.check();
+    expect(twice.sent.map((s) => s.model)).toEqual(["gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]);
+    expect(d.usage.cutOffs).toBe(2);
+    expect(d.model).toBe("gemini-3.1-flash-lite");
 
     const stuck = fakeGemini(() => ({ answer: runaway, finish: "MAX_TOKENS" }));
     await expect(client(stuck.fetchImpl).check()).rejects.toThrow(/cut off/);
-    expect(stuck.sent).toHaveLength(2);
+    expect(stuck.sent).toHaveLength(2 + 3);
   });
 });
 
 describe("prompts", () => {
-  it("judgeFrames asks for whole-number scores, labels every frame, lists the groups and keeps only answers about frames it asked for", async () => {
+  it("judgeFrames asks for whole-number scores and the subject, labels every frame, lists the groups and keeps only answers about frames it asked for", async () => {
     const { fetchImpl, sent } = fakeGemini(() => ({
       answer: {
         frames: [
-          { id: "p1", sharpSubject: 90, eyesOpen: 100, expression: 80, composition: 70, technicalIssue: null, unusable: false },
-          { id: "p2", sharpSubject: 20, eyesOpen: 10, expression: 30, composition: 70, technicalIssue: "motion blur", unusable: true },
+          { id: "p1", subject: "people", sharpSubject: 90, eyesOpen: 100, expression: 80, composition: 70, technicalIssue: null, unusable: false },
+          { id: "p2", subject: "detail", sharpSubject: 20, eyesOpen: 10, expression: 30, composition: 70, technicalIssue: "motion blur", unusable: true },
           { id: "p9", sharpSubject: 100, eyesOpen: 100, expression: 100, composition: 100, unusable: false },
         ],
         keep: [{ group: "g1", frame: "p1" }, { group: "g1", frame: "p9" }, { group: "zz", frame: "p1" }],
@@ -93,11 +102,12 @@ describe("prompts", () => {
     const parts = sent[0]!.body.contents[0]!.parts as ({ text?: string } | { inlineData?: unknown })[];
     expect(parts.filter((p) => "inlineData" in p)).toHaveLength(2);
     expect(parts.map((p) => ("text" in p ? p.text : "")).join("\n")).toMatch(/Group g1: p1, p2/);
-    const schema = sent[0]!.body.generationConfig.responseSchema as { properties: { frames: { items: { properties: Record<string, { type: string }> } } } };
+    const schema = sent[0]!.body.generationConfig.responseSchema as { properties: { frames: { items: { properties: Record<string, { type: string; enum?: string[] }> } } } };
     expect(schema.properties.frames.items.properties.sharpSubject.type).toBe("INTEGER");
+    expect(schema.properties.frames.items.properties.subject.enum).toContain("detail");
     expect(out.frames.map((f) => f.id)).toEqual(["p1", "p2"]);
-    expect(out.frames[0]).toEqual({ id: "p1", sharpSubject: 0.9, eyesOpen: 1, expression: 0.8, composition: 0.7, unusable: false });
-    expect(out.frames[1]).toMatchObject({ sharpSubject: 0.2, technicalIssue: "motion blur", unusable: true });
+    expect(out.frames[0]).toEqual({ id: "p1", subject: "people", sharpSubject: 0.9, eyesOpen: 1, expression: 0.8, composition: 0.7, unusable: false });
+    expect(out.frames[1]).toMatchObject({ subject: "detail", sharpSubject: 0.2, technicalIssue: "motion blur", unusable: true });
     expect([...out.keep]).toEqual([["g1", "p1"]]);
   });
 

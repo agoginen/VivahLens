@@ -29,14 +29,16 @@ import { asLightroomApplies, parseCrsToRecipe, readLightroomSetup, recipeToXmp, 
 import type { ImagePart } from "@vivahlens/llm";
 import { judgeFrames, labelSegments, proposeFrameSettings, proposeStyle, qualityVerdict } from "@vivahlens/llm";
 import { insertXmpPacket, RAW_EXTENSIONS, scanFolder } from "@vivahlens/ingest";
-import { writeGallery } from "./gallery.js";
-import { afterThumbFile, counts, editedDir, faceFile, forLightroomDir, JobSaver, log, previewFile, referenceFile, smallFile, STAGES, thumbFile, workingName, type Job, type Photo, type StageId } from "./job.js";
+import { writeGallery, type GalleryOptions } from "./gallery.js";
+import { afterThumbFile, counts, delivered, editedDir, faceFile, forLightroomDir, JobSaver, log, previewFile, referenceFile, smallFile, STAGES, thumbFile, workingName, type Job, type Photo, type PhotoKind, type StageId } from "./job.js";
 import { COLLECTION_PREFIX, type Services } from "./services.js";
 import type { WorkerPool } from "./workers/pool.js";
 
 export interface PipelineDeps {
   pool: WorkerPool;
   services: Services;
+  /** The studio's gallery settings (name, watermark, web size), read when the gallery is written. */
+  gallery?: () => Promise<GalleryOptions | undefined>;
 }
 
 /** How many cloud calls go out at once, per service. */
@@ -55,7 +57,8 @@ const SEGMENT_SAMPLES = 40;
 const EYES_SHUT_CONFIDENCE = 90;
 /** References shown to the model next to a frame. */
 const NEAREST_REFERENCES = 2;
-const MAX_REFERENCES = 80;
+/** Reference photos read for a style; a bigger folder is sampled evenly across its files. */
+const MAX_REFERENCES = 200;
 
 const isAbort = (err: unknown): boolean => (err instanceof VivahError && err.code === "CANCELLED") || (err instanceof Error && err.name === "AbortError");
 const stopped = (): never => {
@@ -101,12 +104,15 @@ export class Pipeline {
   private abort = new AbortController();
   private busy = false;
   readonly saver: JobSaver;
+  /** The service counters when this pipeline took the job, and the job's spend at that moment: spend grows by the difference. */
+  private readonly ledger: { base: Job["costs"]; rekognition: number; llm: { calls: number; inputTokens: number; outputTokens: number; cutOffs: number } };
 
   constructor(
     readonly job: Job,
     private readonly deps: PipelineDeps,
   ) {
     this.saver = new JobSaver(job);
+    this.ledger = { base: { ...job.costs }, rekognition: this.rekognitionCalls(), llm: { ...this.llmUsage() } };
   }
 
   get running(): boolean {
@@ -132,15 +138,30 @@ export class Pipeline {
     this.saver.touch();
   }
 
+  private rekognitionCalls(): number {
+    const r = this.deps.services.rekognition;
+    return r ? Object.values(r.usage.calls).reduce((s, n) => s + n, 0) : 0;
+  }
+
+  private llmUsage(): { calls: number; inputTokens: number; outputTokens: number; cutOffs: number } {
+    const u = this.deps.services.llm?.usage;
+    return { calls: u?.calls ?? 0, inputTokens: u?.inputTokens ?? 0, outputTokens: u?.outputTokens ?? 0, cutOffs: u?.cutOffs ?? 0 };
+  }
+
+  /** The job's spend: what it had when this pipeline took it, plus what the services have counted since. Survives restarts and other jobs. */
   private spend(): void {
-    const { rekognition, llm } = this.deps.services;
     const c = this.job.costs;
-    if (rekognition) c.rekognitionCalls = Object.values(rekognition.usage.calls).reduce((s, n) => s + n, 0);
-    if (llm) {
-      c.llmCalls = llm.usage.calls;
-      c.llmInputTokens = llm.usage.inputTokens;
-      c.llmOutputTokens = llm.usage.outputTokens;
-    }
+    const { base, rekognition, llm } = this.ledger;
+    const now = this.llmUsage();
+    c.rekognitionCalls = base.rekognitionCalls + (this.rekognitionCalls() - rekognition);
+    c.llmCalls = base.llmCalls + (now.calls - llm.calls);
+    c.llmInputTokens = base.llmInputTokens + (now.inputTokens - llm.inputTokens);
+    c.llmOutputTokens = base.llmOutputTokens + (now.outputTokens - llm.outputTokens);
+  }
+
+  /** How often the model ran into its output limit since this pipeline took the job. */
+  private cutOffs(): number {
+    return this.llmUsage().cutOffs - this.ledger.llm.cutOffs;
   }
 
   // ---------- Step 1: read the dump, find the people ----------
@@ -288,8 +309,11 @@ export class Pipeline {
     const signal = this.begin();
     const job = this.job;
     try {
-      const refs = (await scanFolder(folder, { recursive: false })).filter((a) => /\.jpe?g$/i.test(a.path)).slice(0, MAX_REFERENCES);
-      if (refs.length === 0) throw new VivahError("ASSET_UNREADABLE", "No finished JPEGs were found in that folder.");
+      const found = (await scanFolder(folder, { recursive: true })).filter((a) => /\.jpe?g$/i.test(a.path));
+      // Sub-folders too (a studio's finished work is filed by client), sampled evenly when there is more than enough.
+      const step = Math.max(1, found.length / MAX_REFERENCES);
+      const refs = found.length > MAX_REFERENCES ? Array.from({ length: MAX_REFERENCES }, (_, i) => found[Math.floor(i * step)]!) : found;
+      if (refs.length === 0) throw new VivahError("ASSET_UNREADABLE", "No finished JPEGs were found in that folder or its sub-folders.");
       this.progress("style", 0, refs.length);
       log(job, `Learning the look from ${refs.length} reference photo(s) in ${folder}`);
       await fs.rm(path.join(job.output, ".vivahlens", "refs"), { recursive: true, force: true });
@@ -387,7 +411,9 @@ export class Pipeline {
       job.phase = "done";
       job.deliveredAt = Date.now();
       const c = counts(job);
-      log(job, c.awaiting ? `${c.awaiting} photo(s) are ready for Lightroom in ${forLightroomDir(job.output)}.` : `Delivered ${c.edited} of ${c.raw} photos.`);
+      const cutOffs = this.cutOffs();
+      if (cutOffs) log(job, `The model ran into its output limit ${cutOffs} time(s) and was retried or swapped; no frame was lost to it.`);
+      log(job, c.awaiting ? `${c.awaiting} photo(s) are ready for Lightroom in ${forLightroomDir(job.output)}.` : `Finished ${c.edited} of ${c.raw} photos; approve them in step 5 to put them in the client gallery.`);
     } catch (err) {
       this.failed(err);
     } finally {
@@ -486,7 +512,7 @@ export class Pipeline {
         const verdict = await judgeFrames(llm, { eventType: job.eventType, frames, groups: batch.groups });
         for (const f of verdict.frames) {
           const p = byId.get(f.id);
-          if (p) p.judge = { sharpSubject: f.sharpSubject, eyesOpen: f.eyesOpen, expression: f.expression, composition: f.composition, unusable: f.unusable, ...(f.technicalIssue && { technicalIssue: f.technicalIssue }) };
+          if (p) p.judge = { sharpSubject: f.sharpSubject, eyesOpen: f.eyesOpen, expression: f.expression, composition: f.composition, unusable: f.unusable, subject: f.subject, ...(f.technicalIssue && { technicalIssue: f.technicalIssue }) };
         }
         for (const [g, frame] of verdict.keep) keepOf.set(g, frame);
       } catch (err) {
@@ -542,14 +568,27 @@ export class Pipeline {
     const strength = (p: Photo): number => (p.judge ? p.judge.sharpSubject * 2 + p.judge.eyesOpen * 2 + p.judge.expression + p.judge.composition * 0.5 : (p.cull?.sharpness ?? 0) / 1000);
     const sorted = [...kept].sort((a, b) => strength(a) - strength(b));
     const rankOf = new Map(sorted.map((p, i) => [p.id, sorted.length > 1 ? i / (sorted.length - 1) : 1]));
+    /**
+     * What a frame is ranked as. Someone from a card → people. Faces but nobody from a card → strangers (the guest rule).
+     * No face at all → details (rings, décor, venue, documents), unless the model saw people the face service missed.
+     */
+    const kindOf = (p: Photo): PhotoKind => {
+      const faces = p.faces ?? [];
+      if (faces.some((f) => f.personId && levelOf.has(f.personId))) return "people";
+      if (faces.length) return job.people.length ? "strangers" : "people";
+      if (p.judge?.subject === "people") return job.faces.available && job.people.length ? "strangers" : "people";
+      return "details";
+    };
     let notSelected = 0;
     for (const p of kept) {
       const levels = (p.faces ?? []).flatMap((f) => (f.personId ? [levelOf.get(f.personId) ?? "guest"] : []));
+      p.kind = kindOf(p);
       p.level = job.people.length ? frameLevel(levels) : "L1";
+      if (p.kind === "details") continue;
       if (p.state === "selected" && !p.restored && !selectForLevel(p.level, rankOf.get(p.id) ?? 1)) {
         p.state = "cut";
         p.cutReason = "not-selected";
-        p.cutNote = `${p.level === "guest" ? "Guests" : p.level} keep only their stronger frames`;
+        p.cutNote = p.kind === "strangers" ? "Nobody you marked is in this frame; only the strongest such frames are kept" : `${p.level === "guest" ? "Guests" : p.level} keep only their stronger frames`;
         notSelected++;
       }
     }
@@ -813,8 +852,20 @@ export class Pipeline {
   }
 
   private async deliver(): Promise<void> {
-    await writeGallery(this.job);
-    log(this.job, `Gallery written to ${path.join(this.job.output, "gallery")}`);
+    await this.refreshGallery();
+    const c = counts(this.job);
+    log(this.job, c.delivered ? `Client gallery written with ${c.delivered} approved photo(s): ${path.join(this.job.output, "gallery", "index.html")}` : `Client gallery prepared (empty until photos are approved): ${path.join(this.job.output, "gallery", "index.html")}`);
+  }
+
+  /** Brings the client gallery in line with what is delivered: approved, not flagged. Cheap when nothing changed. */
+  private async refreshGallery(): Promise<void> {
+    await writeGallery(this.job, { pool: this.deps.pool, options: await this.deps.gallery?.() });
+  }
+
+  /** The gallery settings changed: every copy is made again with them. */
+  async rewriteGallery(): Promise<void> {
+    await writeGallery(this.job, { pool: this.deps.pool, options: await this.deps.gallery?.() }, { remake: true });
+    await this.saver.flush();
   }
 
   /** The photographer has exported from Lightroom: take the JPEGs in `edited` into the job. */
@@ -847,7 +898,7 @@ export class Pipeline {
         this.progress("edit", ++done, names.length);
       });
       if (matched) {
-        await writeGallery(job);
+        await this.refreshGallery();
         job.deliveredAt = Date.now();
       }
       log(job, `Lightroom export: ${matched} photo(s) taken in${unmatched.length ? `, ${unmatched.length} file(s) not recognised` : ""}.`);
@@ -879,7 +930,7 @@ export class Pipeline {
     try {
       job.phase = "running";
       await this.edit(photos, signal);
-      await writeGallery(job);
+      await this.refreshGallery();
       job.phase = "done";
     } catch (err) {
       this.failed(err);
@@ -889,8 +940,31 @@ export class Pipeline {
     }
   }
 
-  async approve(ids: readonly string[] | "all", on = true): Promise<void> {
-    for (const p of this.job.photos) if (p.state === "edited" && (ids === "all" || ids.includes(p.id))) p.approved = on;
+  /** Approves frames for delivery: finished ones, or proposals waiting for Lightroom ("send this one on"). */
+  async approve(ids: readonly string[] | "all" | "unflagged", on = true): Promise<void> {
+    for (const p of this.job.photos) {
+      if (p.state !== "edited" && p.state !== "awaiting-export") continue;
+      if (ids === "all" || (ids === "unflagged" && !p.retouch) || (ids !== "unflagged" && ids.includes(p.id))) p.approved = on;
+    }
+    if (this.job.phase === "done") await this.refreshGallery();
+    await this.saver.flush();
+  }
+
+  /** Sets frames aside in review. Recoverable like any cut; their Lightroom hand-off files go. */
+  async reject(ids: readonly string[]): Promise<void> {
+    const dir = forLightroomDir(this.job.output);
+    for (const p of this.job.photos) {
+      if (!ids.includes(p.id) || p.state === "cut" || p.state === "editing") continue;
+      p.state = "cut";
+      p.cutReason = "rejected";
+      p.cutNote = "Rejected in review";
+      p.approved = false;
+      p.restored = false;
+      const base = path.join(dir, workingName(p));
+      await Promise.all([`${base}${path.extname(p.path).toLowerCase()}`, `${base}.xmp`].map((f) => fs.rm(f, { force: true })));
+      p.sidecar = undefined;
+    }
+    if (this.job.phase === "done") await this.refreshGallery();
     await this.saver.flush();
   }
 
@@ -901,6 +975,7 @@ export class Pipeline {
       if (on && note) p.retouchNote = note;
       if (!on) p.retouchNote = undefined;
     }
+    if (this.job.phase === "done") await this.refreshGallery();
     await this.saver.flush();
   }
 

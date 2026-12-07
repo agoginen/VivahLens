@@ -74,6 +74,10 @@ export class WorkerPool {
     return this.submit({ op: "reference", asset, outFile }) as Promise<{ stats: ImageStats; xmp?: string; camera?: string }>;
   }
 
+  deliver(req: Omit<Extract<WorkerRequest, { op: "deliver" }>, "id" | "op">): Promise<void> {
+    return this.submit({ op: "deliver", ...req }) as Promise<void>;
+  }
+
   private submit(request: Request): Promise<unknown> {
     if (this.closed) return Promise.reject(new VivahError("CANCELLED", "The worker pool has been closed"));
     return new Promise((resolve, reject) => {

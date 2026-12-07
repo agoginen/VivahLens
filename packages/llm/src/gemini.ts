@@ -50,6 +50,8 @@ export interface GeminiUsage {
   inputTokens: number;
   outputTokens: number;
   imageTokens: number;
+  /** Answers that ran into the output limit (a runaway number, usually) and were retried. */
+  cutOffs: number;
 }
 
 export const DEFAULT_MODEL = "gemini-3.5-flash-lite";
@@ -67,7 +69,7 @@ interface GeminiReply {
 }
 
 export class GeminiClient {
-  readonly usage: GeminiUsage = { calls: 0, inputTokens: 0, outputTokens: 0, imageTokens: 0 };
+  readonly usage: GeminiUsage = { calls: 0, inputTokens: 0, outputTokens: 0, imageTokens: 0, cutOffs: 0 };
   private readonly fetchImpl: typeof fetch;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly base: string;
@@ -115,13 +117,14 @@ export class GeminiClient {
         lastError = outcome.error;
         if (outcome.kind === "cut-off") {
           // Schema-bound decoding at temperature 0 can lock into a runaway number ("10.000000000000002E-15000…") that
-          // only ends at the output limit. A little randomness breaks the loop; a second cut-off is given up on.
+          // only ends at the output limit. A little randomness usually breaks the loop; if not, another model gets a go.
+          this.usage.cutOffs++;
           if (!nudged) {
             nudged = true;
             req = { ...req, temperature: Math.max(0.5, req.temperature ?? 0), maxOutputTokens: (req.maxOutputTokens ?? 4096) * 2 };
             continue;
           }
-          throw outcome.error;
+          break;
         }
         if (outcome.kind === "retry" && attempt < MAX_ATTEMPTS) {
           await this.sleep(outcome.afterMs ?? Math.min(20_000, 1000 * 2 ** attempt));

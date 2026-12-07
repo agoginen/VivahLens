@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import jpeg from "jpeg-js";
 import { cullMetrics, cameraKey, imageStats, srgbToLab, VivahError, type AssetRef, type CullMetrics, type EditRecipe, type ImageStats, type Rgba } from "@vivahlens/core";
+import { finishFile, loadWatermark, type Watermark, type WatermarkPosition } from "@vivahlens/delivery";
 import { analyzePhoto, applyOrientation, downscale, readOrientation, type ExifInfo } from "@vivahlens/ingest";
 import { encodeJpeg, renderRecipe } from "@vivahlens/render";
 
@@ -14,7 +15,8 @@ export type WorkerRequest =
   | { id: number; op: "finish"; jpegFile: string; thumbFile: string; faceBoxes?: Box[] }
   | { id: number; op: "preview"; thumbFile: string; recipe: EditRecipe; outFile: string }
   | { id: number; op: "crop"; jpegFile: string; outFile: string; box: Box; size: number }
-  | { id: number; op: "reference"; asset: AssetRef; outFile: string };
+  | { id: number; op: "reference"; asset: AssetRef; outFile: string }
+  | { id: number; op: "deliver"; source: string; dest: string; maxEdgePx: number; watermark?: { file: string; position?: WatermarkPosition; opacity?: number } };
 
 /** One photo read: thumbnails on disk, measurements and metadata back. */
 export interface Analyzed {
@@ -132,7 +134,23 @@ async function handle(req: WorkerRequest): Promise<unknown> {
       return crop(req);
     case "reference":
       return reference(req);
+    case "deliver":
+      return deliver(req);
   }
+}
+
+const watermarks = new Map<string, Promise<Watermark>>();
+
+/** A web-size, optionally watermarked copy of a finished photo for the client gallery; location data never travels with it. */
+async function deliver(req: Extract<WorkerRequest, { op: "deliver" }>): Promise<void> {
+  await fs.mkdir(path.dirname(req.dest), { recursive: true });
+  let watermark: Watermark | undefined;
+  if (req.watermark) {
+    const key = `${req.watermark.file}|${req.watermark.position ?? ""}|${req.watermark.opacity ?? ""}`;
+    if (!watermarks.has(key)) watermarks.set(key, loadWatermark(req.watermark.file, { ...(req.watermark.position && { position: req.watermark.position }), ...(req.watermark.opacity !== undefined && { opacity: req.watermark.opacity }) }));
+    watermark = await watermarks.get(key)!;
+  }
+  await finishFile(req.source, req.dest, { maxEdgePx: req.maxEdgePx, scrubGps: true, ...(watermark && { watermark }) });
 }
 
 parentPort?.on("message", async (request: WorkerRequest) => {

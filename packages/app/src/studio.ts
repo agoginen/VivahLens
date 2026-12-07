@@ -16,6 +16,8 @@ export interface Settings {
   lastOutput?: string;
   lastReferences?: string;
   lastStyleId?: string;
+  /** The client gallery: studio name, watermark, web size. */
+  gallery?: { studioName?: string; watermark?: { file: string; position?: "bottom-right" | "bottom-left" | "top-right" | "top-left" | "center"; opacity?: number }; webEdgePx?: number; fullSizeLinks?: boolean };
 }
 
 export interface SavedStyle {

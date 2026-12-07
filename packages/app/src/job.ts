@@ -1,8 +1,9 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import type { CullMetrics, CullReason, EditRecipe, EventType, ImageStats, StyleProfile, VipLevel } from "@vivahlens/core";
+import type { CullMetrics, CullReason, EditRecipe, EventType, FrameSubject, ImageStats, StyleProfile, VipLevel } from "@vivahlens/core";
 
-export const JOB_VERSION = 2;
+/** 3: frame kinds, face age and gender, cameras with clock offsets, keep ratios, corrections learned from exports. */
+export const JOB_VERSION = 3;
 
 /** The stages of a run, in order. */
 export const STAGES = ["ingest", "cull", "rank", "edit", "qc", "deliver"] as const;
@@ -53,7 +54,14 @@ export interface Judgement {
   composition: number;
   technicalIssue?: string;
   unusable: boolean;
+  subject?: FrameSubject;
 }
+
+/**
+ * How a frame is ranked: `people` has someone from a card in it (VIP levels apply), `strangers` has faces but nobody
+ * from a card (the guest rule applies), `details` has nobody — rings, décor, venue, documents — and is never cut by ratio.
+ */
+export type PhotoKind = "people" | "strangers" | "details";
 
 export interface Photo {
   /** Short stable id, safe in URLs and file names. */
@@ -72,6 +80,7 @@ export interface Photo {
   stats?: ImageStats;
   faces?: PhotoFace[];
   judge?: Judgement;
+  kind?: PhotoKind;
   level?: VipLevel;
   segment?: number;
   state: PhotoState;
@@ -114,6 +123,40 @@ export interface Segment {
   to: number;
 }
 
+/** A camera body seen in the dump, with the clock offset that brings it in line with the main body. */
+export interface Camera {
+  /** The body (make, model, serial), as `CullMetrics.camera` carries it. */
+  key: string;
+  name: string;
+  frames: number;
+  /** Capture times by the body's own clock. */
+  from?: number;
+  to?: number;
+  /** Added to this body's capture times. */
+  offsetMs: number;
+  /** What the appearances of the same people on this body and the main one suggest the offset is. */
+  suggestion?: { offsetMs: number; persons: number; agreement: number };
+}
+
+/** How much of each level is kept, as the share of frames (by strength rank) that survives. L1 and details always do. */
+export interface KeepRules {
+  /** Roughly how many photos to deliver; when set, the shares were scaled to meet it. */
+  target?: number;
+  share: { L2: number; L3: number; guest: number };
+}
+
+export const DEFAULT_KEEP: KeepRules["share"] = { L2: 0.75, L3: 0.5, guest: 0.25 };
+
+/** Choices for a run beyond the engine. */
+export interface RunOptions {
+  /** Ask the model for a crop in the photographer's usual ratio (default: when the references crop). */
+  proposeCrops?: boolean;
+  /** Write `.xmp` sidecars beside the RAW originals in the dump instead of copying them (opt-in: it writes into the dump). */
+  sidecarsInDump?: boolean;
+  /** Imagen's own retouch options. */
+  imagen?: { crop?: boolean; straighten?: boolean; smoothSkin?: boolean; subjectMask?: boolean };
+}
+
 export interface Progress {
   stage: StageId | "scan" | "faces" | "style" | "idle";
   done: number;
@@ -153,6 +196,9 @@ export interface Job {
   photos: Photo[];
   people: Person[];
   segments: Segment[];
+  cameras?: Camera[];
+  keep?: KeepRules;
+  options?: RunOptions;
   style?: StyleProfile;
   /** The reference photos the style was learned from, for per-frame comparisons. */
   references: Reference[];
@@ -255,8 +301,8 @@ export async function loadJob(output: string): Promise<Job | undefined> {
     const parsed = JSON.parse(await fs.readFile(jobFile(output), "utf8")) as Omit<Job, "engine"> & { engine: string };
     if (!Array.isArray(parsed.photos)) return undefined;
     if (parsed.version !== JOB_VERSION) {
-      // Jobs from the first version: the built-in editor is gone, and the new fields have defaults.
-      if ((parsed.version as number) !== 1) return undefined;
+      // Older jobs: the built-in editor is gone (v1) and the new fields have defaults (v2 → v3).
+      if (![1, 2].includes(parsed.version as number)) return undefined;
       parsed.version = JOB_VERSION;
       parsed.references ??= [];
       parsed.costs ??= { rekognitionCalls: 0, llmCalls: 0, llmInputTokens: 0, llmOutputTokens: 0, imagenPhotos: 0, adobePhotos: 0 };
@@ -276,6 +322,9 @@ export async function loadJob(output: string): Promise<Job | undefined> {
   }
 }
 
+/** A frame the client gets: finished, approved by the photographer, and not waiting for a retoucher. */
+export const delivered = (p: Photo): boolean => p.state === "edited" && p.approved === true && !p.retouch;
+
 /** Counts the page shows. */
 export function counts(job: Job) {
   const byLevel: Record<VipLevel, number> = { L1: 0, L2: 0, L3: 0, guest: 0 };
@@ -286,16 +335,20 @@ export function counts(job: Job) {
   let failed = 0;
   let flagged = 0;
   let approved = 0;
+  let details = 0;
+  let deliveredCount = 0;
   for (const p of job.photos) {
     if (p.state === "cut") cut++;
     else if (p.state === "edited") {
       edited++;
-      byLevel[p.level ?? "guest"]++;
+      if (p.kind === "details") details++;
+      else byLevel[p.level ?? "guest"]++;
       if (p.retouch) flagged++;
       if (p.approved) approved++;
+      if (delivered(p)) deliveredCount++;
     } else if (p.state === "awaiting-export") awaiting++;
     else if (p.state === "failed") failed++;
     if (p.state === "selected" || p.state === "editing" || p.state === "awaiting-export" || p.state === "edited") selected++;
   }
-  return { raw: job.photos.length, cut, edited, awaiting, selected, failed, flagged, approved, byLevel };
+  return { raw: job.photos.length, cut, edited, awaiting, selected, failed, flagged, approved, details, delivered: deliveredCount, byLevel };
 }

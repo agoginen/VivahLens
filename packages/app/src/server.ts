@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { execFile } from "node:child_process";
 import { createReadStream, promises as fs } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -7,7 +8,7 @@ import { z } from "zod";
 import { StyleProfileSchema, VivahError, VIP_LEVELS } from "@vivahlens/core";
 import { writeZip } from "@vivahlens/delivery";
 import { BrowseError, checkFolder, createFolder, listFolder, places, startFolder, type BrowseCode } from "./browse.js";
-import { counts, ENGINES, faceFile, forLightroomDir, loadJob, newJob, thumbFile, type Job, type Photo } from "./job.js";
+import { counts, delivered, ENGINES, faceFile, forLightroomDir, loadJob, newJob, thumbFile, type Job, type Photo } from "./job.js";
 import { Pipeline } from "./pipeline.js";
 import { buildServices, configureProxy, estimateRun, ServiceMonitor, sweepCollections, type Services } from "./services.js";
 import { Studio, studioDir } from "./studio.js";
@@ -46,10 +47,20 @@ const Style = z.discriminatedUnion("mode", [
   z.object({ mode: z.literal("imagen"), key: z.number().int() }),
 ]);
 const EngineBody = z.object({ engine: z.enum(ENGINES as [string, ...string[]]) }).strict();
-const Approve = z.object({ ids: z.union([Ids, z.literal("all")]), on: z.boolean().default(true) }).strict();
+const Approve = z.object({ ids: z.union([Ids, z.literal("all"), z.literal("unflagged")]), on: z.boolean().default(true) }).strict();
 const Retouch = z.object({ ids: Ids, on: z.boolean(), note: z.string().max(500).optional() }).strict();
 const Restore = z.object({ ids: Ids }).strict();
+const Reject = z.object({ ids: Ids }).strict();
 const NewFolder = z.object({ parent: FolderPath, name: z.string().min(1).max(200) }).strict();
+const GallerySettings = z
+  .object({
+    studioName: z.string().max(80).optional(),
+    watermark: z.object({ file: z.string().max(4096), position: z.enum(["bottom-right", "bottom-left", "top-right", "top-left", "center"]).optional(), opacity: z.number().min(0.05).max(1).optional() }).nullable().optional(),
+    webEdgePx: z.number().int().min(800).max(6000).optional(),
+    fullSizeLinks: z.boolean().optional(),
+  })
+  .strict();
+const Reveal = z.object({ path: FolderPath }).strict();
 
 const BROWSE_STATUS: Record<BrowseCode, number> = { RELATIVE: 400, MISSING: 404, NOT_A_FOLDER: 400, DENIED: 403, BAD_NAME: 400, EXISTS: 409, FAILED: 500 };
 const MAX_BODY = 2_000_000;
@@ -64,12 +75,21 @@ const ASSETS: Record<string, string> = {
 
 class Busy extends Error {}
 
+/** Opens a folder in the file manager. No shell: the path is one argument. Failing only means the person opens it themselves. */
+async function revealFolder(folder: string): Promise<void> {
+  const [command, args] = process.platform === "win32" ? ["explorer.exe", [folder]] : process.platform === "darwin" ? ["/usr/bin/open", [folder]] : ["xdg-open", [folder]];
+  await new Promise<void>((resolve) => {
+    execFile(command, args, { timeout: 10_000, windowsHide: true }, () => resolve());
+  });
+}
+
 /** What the page shows about a photo: everything but the big numbers. */
 const photoView = (p: Photo) => ({
   id: p.id,
   name: p.name,
   state: p.state,
   level: p.level,
+  kind: p.kind,
   segment: p.segment,
   cutReason: p.cutReason,
   cutNote: p.cutNote,
@@ -91,6 +111,7 @@ const photoView = (p: Photo) => ({
   approved: p.approved === true,
   retouch: p.retouch === true,
   retouchNote: p.retouchNote,
+  delivered: delivered(p),
   restored: p.restored === true,
   error: p.error,
   recipe: p.recipe?.adjustments,
@@ -105,6 +126,9 @@ const jobView = (job: Job) => ({
   output: job.output,
   phase: job.phase,
   engine: job.engine,
+  cameras: job.cameras ?? [],
+  keep: job.keep,
+  options: job.options ?? {},
   people: job.people,
   segments: job.segments,
   style: job.style && { id: job.style.id, name: job.style.name, summary: job.style.summary, source: job.style.source, references: job.style.references, imagenProfile: job.style.imagenProfile, lightroom: job.style.lightroom },
@@ -161,7 +185,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
   let monitor = new ServiceMonitor(services);
   let pipeline: Pipeline | undefined;
 
-  const deps = () => ({ pool, services });
+  const deps = () => ({ pool, services, gallery: async () => (await studio.settings()).gallery });
 
   const state = async () => {
     const job = pipeline?.job;
@@ -350,6 +374,11 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
         await idle().approve(b.ids, b.on);
         return send(res, 200, { ok: true });
       }
+      case "/api/reject": {
+        const b = parse(Reject, body);
+        await idle().reject(b.ids);
+        return send(res, 200, { ok: true });
+      }
       case "/api/retouch": {
         const b = parse(Retouch, body);
         await idle().flag(b.ids, b.on, b.note);
@@ -363,12 +392,33 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
       }
       case "/api/zip": {
         const p = idle();
-        const files = p.job.photos.flatMap((ph) => (ph.state === "edited" && ph.edited ? [ph.edited.file] : []));
-        if (files.length === 0) return send(res, 400, { error: "Nothing has been edited yet." });
+        // The archive is the delivery: approved frames that are not waiting for a retoucher.
+        const files = p.job.photos.flatMap((ph) => (delivered(ph) && ph.edited ? [ph.edited.file] : []));
+        if (files.length === 0) return send(res, 400, { error: counts(p.job).edited ? "Nothing is approved yet: approve the photos the client should get, then pack the archive." : "Nothing has been edited yet." });
         const result = await writeZip({ files, outBase: path.join(p.job.output, "VivahLens-delivery") });
         p.job.zip = result.archives;
         await p.saver.flush();
         return send(res, 200, { archives: result.archives, entries: result.entries });
+      }
+      case "/api/gallery/settings": {
+        const b = parse(GallerySettings, body);
+        const current = (await studio.settings()).gallery ?? {};
+        const { watermark, ...rest } = b;
+        const next = { ...current, ...rest, ...(watermark === null ? { watermark: undefined } : watermark ? { watermark } : {}) };
+        if (next.watermark) await fs.access(next.watermark.file).catch(() => { throw new VivahError("ASSET_UNREADABLE", `The watermark file was not found: ${next.watermark!.file}`); });
+        await studio.remember({ gallery: next });
+        if (pipeline && !pipeline.running && pipeline.job.phase === "done") await pipeline.rewriteGallery();
+        return send(res, 200, await state());
+      }
+      case "/api/reveal": {
+        // Opens a folder of the job in the file manager; only folders under the job's output or the dump.
+        const b = parse(Reveal, body);
+        const p = idle();
+        const target = path.resolve(b.path);
+        const allowed = [p.job.output, p.job.input].some((root) => target === path.resolve(root) || target.startsWith(path.resolve(root) + path.sep));
+        if (!allowed) return send(res, 403, { error: "Only the job's own folders can be opened from here." });
+        await revealFolder(target);
+        return send(res, 200, { ok: true });
       }
       case "/api/services/check":
         await monitor.check();
