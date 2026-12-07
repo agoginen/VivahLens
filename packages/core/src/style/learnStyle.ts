@@ -1,17 +1,96 @@
 import type { EditRecipe } from "../recipe/editRecipe.js";
 import { medianStats, type ImageStats } from "./imageStats.js";
 import { profileFromRecipes } from "./profileFromRecipes.js";
-import type { StyleProfile, StyleTargets } from "./styleProfile.js";
+import type { LightroomHabits, StyleProfile, StyleTargets } from "./styleProfile.js";
+
+/** Lightroom's own bookkeeping in a finished photo's XMP, beyond the sliders: how the photographer's Lightroom is set up. */
+export interface ReferenceLightroom {
+  /** "As Shot", "Custom", "Auto"… */
+  whiteBalance?: string;
+  /** Kelvin, absolute (a RAW edit's value; for an "As Shot" edit it is Lightroom's reading of the camera's balance). */
+  temperature?: number;
+  tint?: number;
+  cameraProfile?: string;
+  processVersion?: string;
+  lensProfile?: boolean;
+  /** The camera that took the reference (see `cameraKey`), so as-shot readings are kept per camera. */
+  camera?: string;
+}
 
 /** One of the photographer's finished reference photos, measured, with the Lightroom settings it carried if it had any. */
 export interface Reference {
   stats: ImageStats;
   /** Camera Raw develop settings found in the file's XMP, when it was exported by Lightroom/Camera Raw with metadata. */
   recipe?: EditRecipe;
+  lightroom?: ReferenceLightroom;
 }
 
 /** At least this share of references must carry Lightroom settings for those settings (rather than the pixels) to define the look. */
 const XMP_SHARE = 0.5;
+/** As-shot readings of one camera must agree this closely to count as its fixed balance (a camera on auto balance will not). */
+const AS_SHOT_SPREAD_K = 150;
+const AS_SHOT_SPREAD_TINT = 6;
+
+/** "Canon EOS R3", not "Canon Canon EOS R3": the make is dropped when the model already starts with it. */
+export const cameraName = (...parts: (string | undefined)[]): string | undefined =>
+  parts.filter(Boolean).join(" ").replace(/\s+/g, " ").trim().replace(/^(\S+) \1\b/i, "$1") || undefined;
+
+/** One string for a camera, the same whichever side (dump or references) it is built from. */
+export const cameraKey = (...parts: (string | undefined)[]): string | undefined => cameraName(...parts)?.toLowerCase();
+
+const median = (values: number[]): number => {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+};
+
+const mode = (values: (string | undefined)[]): string | undefined => {
+  const counts = new Map<string, number>();
+  for (const v of values) if (v) counts.set(v, (counts.get(v) ?? 0) + 1);
+  return [...counts].sort((a, b) => b[1] - a[1])[0]?.[0];
+};
+
+/**
+ * The photographer's Lightroom habits from their finished photos: the profile and process version they work in, whether
+ * lens corrections are on, and, per camera, what Lightroom calls that camera's as-shot balance when they leave it alone.
+ */
+export function lightroomHabits(references: readonly Reference[]): LightroomHabits | undefined {
+  const setups = references.flatMap((r) => (r.lightroom ? [r.lightroom] : []));
+  if (setups.length === 0) return undefined;
+  const habits: LightroomHabits = {};
+  const profile = mode(setups.map((s) => s.cameraProfile));
+  if (profile) habits.cameraProfile = profile;
+  const processVersion = mode(setups.map((s) => s.processVersion));
+  if (processVersion) habits.processVersion = processVersion;
+  const lens = setups.filter((s) => s.lensProfile !== undefined);
+  if (lens.length) habits.lensCorrections = lens.filter((s) => s.lensProfile).length * 2 >= lens.length;
+
+  const byCamera = new Map<string, { tempK: number; tint: number }[]>();
+  for (const s of setups) {
+    if (s.whiteBalance !== "As Shot" || !s.camera || s.temperature === undefined || s.tint === undefined) continue;
+    byCamera.set(s.camera, [...(byCamera.get(s.camera) ?? []), { tempK: s.temperature, tint: s.tint }]);
+  }
+  const asShot: NonNullable<LightroomHabits["asShot"]> = {};
+  for (const [camera, readings] of byCamera) {
+    if (readings.length < 2) continue;
+    const temps = readings.map((r) => r.tempK);
+    const tints = readings.map((r) => r.tint);
+    if (Math.max(...temps) - Math.min(...temps) > AS_SHOT_SPREAD_K || Math.max(...tints) - Math.min(...tints) > AS_SHOT_SPREAD_TINT) continue;
+    asShot[camera] = { tempK: Math.round(median(temps)), tint: Math.round(median(tints)), frames: readings.length };
+  }
+  if (Object.keys(asShot).length) habits.asShot = asShot;
+  return Object.keys(habits).length ? habits : undefined;
+}
+
+/** A few words on the habits, for the page. */
+export function describeLightroom(habits: LightroomHabits): string {
+  const parts: string[] = [];
+  if (habits.cameraProfile) parts.push(`${habits.cameraProfile} profile`);
+  if (habits.lensCorrections !== undefined) parts.push(habits.lensCorrections ? "lens corrections on" : "lens corrections off");
+  const anchors = Object.keys(habits.asShot ?? {}).length;
+  if (anchors) parts.push(`as-shot white balance known for ${anchors} camera${anchors === 1 ? "" : "s"}`);
+  return parts.join(", ");
+}
 
 const describe = (t: StyleTargets): string => {
   const parts: string[] = [];
@@ -35,15 +114,18 @@ const describe = (t: StyleTargets): string => {
 export function learnStyle(references: readonly Reference[], opts: { id: string; name: string }): StyleProfile {
   if (references.length === 0) throw new Error("Add at least one finished photo to learn a style from.");
   const targets = medianStats(references.map((r) => r.stats));
+  const habits = lightroomHabits(references);
   const withXmp = references.flatMap((r) => (r.recipe && Object.keys(r.recipe.adjustments).length > 0 ? [r.recipe] : []));
   if (withXmp.length >= Math.max(1, Math.ceil(XMP_SHARE * references.length))) {
     const fromXmp = profileFromRecipes(withXmp, { id: opts.id, name: opts.name });
+    const setup = habits ? describeLightroom(habits) : "";
     return {
       ...fromXmp,
-      summary: `Lightroom settings read from ${withXmp.length} of ${references.length} reference photos; ${describe(targets)}.`,
+      summary: `Lightroom settings read from ${withXmp.length} of ${references.length} reference photos; ${describe(targets)}${setup ? `; ${setup}` : ""}.`,
       targets,
       references: references.length,
       source: "xmp",
+      ...(habits && { lightroom: habits }),
     };
   }
   return {
@@ -55,6 +137,7 @@ export function learnStyle(references: readonly Reference[], opts: { id: string;
     targets,
     references: references.length,
     source: "pixels",
+    ...(habits && { lightroom: habits }),
   };
 }
 

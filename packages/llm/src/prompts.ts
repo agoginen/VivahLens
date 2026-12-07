@@ -150,6 +150,8 @@ export function sanitizeAdjustments(raw: unknown): RecipeAdjustments {
     const o: Record<string, number> = {};
     if (isNum(wb.tempK) && wb.tempK >= 2000) o.tempK = round(clamp(wb.tempK, 2000, 50000));
     if (isNum(wb.tint) && wb.tint !== 0) o.tint = round(clamp(wb.tint, -150, 150));
+    if (isNum(wb.shiftK) && wb.shiftK !== 0) o.shiftK = round(clamp(wb.shiftK, -3000, 3000));
+    if (isNum(wb.shiftTint) && wb.shiftTint !== 0) o.shiftTint = round(clamp(wb.shiftTint, -150, 150));
     if (Object.keys(o).length) out.whiteBalance = o;
   }
   const hsl = r.hsl as Record<string, Record<string, unknown>> | undefined;
@@ -199,25 +201,44 @@ export async function proposeStyle(llm: GeminiClient, args: { references: ImageP
 const FRAME_KEYS = ["exposure", "contrast", "highlights", "shadows", "whites", "blacks"] as const;
 
 /**
- * The settings for one frame: starting from the style's base, the exposure, white balance and tone values that make
- * this particular frame match the references. Everything else in the base stays.
+ * The settings for one frame: starting from the style's base, the exposure and tone values that make this particular
+ * frame match the references, and how far to move the white balance from the camera's own (a shift, because the camera's
+ * balance in Kelvin is known only to Lightroom; photographers mostly leave it). Everything else in the base stays.
  */
 export async function proposeFrameSettings(llm: GeminiClient, args: { frame: ImagePart; references: ImagePart[]; base: RecipeAdjustments; description: string }): Promise<RecipeAdjustments> {
   const parts: (string | ImagePart)[] = [
     `You are finishing one photo in a photographer's style. The style: ${args.description}\nBase develop settings already applied to every photo: ${JSON.stringify(args.base)}\nReference photos in the finished style:`,
     ...args.references,
-    "Photo to finish (as shot, unedited):",
+    "Photo to finish (as shot, unedited, shown with the camera's own white balance):",
     args.frame,
-    "Give the FINAL values of exposure (stops), whiteBalance.tempK and whiteBalance.tint, highlights, shadows, whites, blacks and contrast for this photo so that, with the base settings, it matches the references' brightness, warmth and tonal feel. Correct this photo's own exposure and colour cast; do not restate the base's other settings.",
+    "Give the FINAL values of exposure (stops), highlights, shadows, whites, blacks and contrast for this photo so that, with the base settings, it matches the references' brightness and tonal feel; correct this photo's own exposure. For colour, say how far the white balance should move from the camera's own to match the references' warmth: most frames need no move at all. Do not restate the base's other settings.",
   ];
   const schema: JsonSchema = {
     type: "OBJECT",
-    properties: { exposure: num("stops, two decimal places"), whiteBalance: { type: "OBJECT", properties: { tempK: int("Kelvin"), tint: int() } }, highlights: int(), shadows: int(), whites: int(), blacks: int(), contrast: int(), notes: str("one short line") },
-    required: ["exposure", "whiteBalance"],
+    properties: {
+      exposure: num("stops, two decimal places"),
+      whiteBalanceShift: {
+        type: "OBJECT",
+        properties: { kelvin: int("0 keeps the camera's balance; negative is cooler (bluer), positive warmer; rarely beyond ±500"), tint: int("0 keeps it; negative is greener, positive more magenta; rarely beyond ±15") },
+        required: ["kelvin", "tint"],
+      },
+      highlights: int(),
+      shadows: int(),
+      whites: int(),
+      blacks: int(),
+      contrast: int(),
+      notes: str("one short line"),
+    },
+    required: ["exposure", "whiteBalanceShift"],
   };
   const reply = await llm.json({ parts, schema, validate: (v) => (v && typeof v === "object" ? (v as Record<string, unknown>) : {}), maxOutputTokens: 1024 });
-  const picked = sanitizeAdjustments(Object.fromEntries(Object.entries(reply).filter(([k]) => (FRAME_KEYS as readonly string[]).includes(k) || k === "whiteBalance")));
-  return RecipeAdjustmentsSchema.parse({ ...args.base, ...picked });
+  const shift = (reply.whiteBalanceShift ?? {}) as Record<string, unknown>;
+  const picked = sanitizeAdjustments({
+    ...Object.fromEntries(Object.entries(reply).filter(([k]) => (FRAME_KEYS as readonly string[]).includes(k))),
+    whiteBalance: { shiftK: shift.kelvin, shiftTint: shift.tint },
+  });
+  const whiteBalance = { ...args.base.whiteBalance, ...picked.whiteBalance };
+  return RecipeAdjustmentsSchema.parse({ ...args.base, ...picked, ...(Object.keys(whiteBalance).length && { whiteBalance }) });
 }
 
 // ---------- Quality check ----------

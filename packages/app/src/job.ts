@@ -64,6 +64,8 @@ export interface Photo {
   width?: number;
   height?: number;
   camera?: string;
+  /** Whether the camera's white balance was set by hand (a fixed balance Lightroom reads the same for every frame) or automatic. */
+  whiteBalance?: "auto" | "manual";
   /** Capture time, epoch ms (camera clock), else the file's modified time. */
   capturedAt?: number;
   cull?: CullMetrics;

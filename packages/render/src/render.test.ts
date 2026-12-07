@@ -99,6 +99,13 @@ describe("exposure and white balance", () => {
     expect(magenta[1]).toBeLessThan(magenta[2] - 8);
   });
 
+  it("draws a shift from the camera's balance exactly like the absolute temperature it lands on", () => {
+    const byShift = centre(renderRecipe(grey, recipe({ whiteBalance: { shiftK: 2500, shiftTint: 100 } })));
+    const byAbsolute = centre(renderRecipe(grey, recipe({ whiteBalance: { tempK: 8000, tint: 100 } })));
+    expect(byShift).toEqual(byAbsolute);
+    expect(centre(renderRecipe(grey, recipe({ whiteBalance: { tempK: 6000, shiftK: 500 } }), { asShotTempK: 6500 }))).toEqual([119, 119, 119]);
+  });
+
   it("models black-body light sensibly", () => {
     const [r65, , b65] = illuminantRgb(6500);
     expect(r65).toBeGreaterThan(0.85);

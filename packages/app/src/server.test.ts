@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -83,7 +83,7 @@ function fakeGemini() {
       answer = { description: "Warm, soft, lifted shadows.", settings: { contrast: -8, shadows: 18, whiteBalance: { tempK: 9000 }, grain: { amount: 10, size: 25, roughness: 50 } } };
     } else if (text.includes("Photo to finish")) {
       kinds.push("frame");
-      answer = { exposure: 0.3, whiteBalance: { tempK: 6200, tint: 4 }, highlights: -20, shadows: 25, notes: "warm it up" };
+      answer = { exposure: 0.3, whiteBalanceShift: { kelvin: 300, tint: 4 }, highlights: -20, shadows: 25, notes: "warm it up" };
     } else if (text.includes("just finished to match")) {
       kinds.push("qc");
       answer = { styleMatch: 82, issues: [], retouch: false, note: "fine" };
@@ -196,13 +196,21 @@ describe("the five steps through the server", () => {
     expect(learned.body.job.engine).toBe("sidecar");
     expect(learned.body.estimate.lines.map((l: any) => l.what)).toEqual([expect.stringMatching(/^Gemini/)]);
 
-    // Step 4: cull with the model, then hand off to Lightroom through sidecars.
+    // Step 4: cull with the model, then hand off to Lightroom through sidecars. A stale hand-off of the frame about to be
+    // cut, left by an earlier run, must not survive.
+    const cutSoonId = photos.find((p) => p.name === "CAM-A/a3-blurry.jpg").id as string;
+    const staleHandoff = path.join(s.job.output, "for-lightroom", `${cutSoonId}-a3-blurry`);
+    mkdirSync(path.dirname(staleHandoff), { recursive: true });
+    writeFileSync(`${staleHandoff}.jpg`, "stale");
+    writeFileSync(`${staleHandoff}.xmp`, "stale");
     expect((await api("POST", "/api/run", {})).status).toBe(202);
     await until(async () => ["done", "failed", "scanned"].includes((await api("GET", "/api/state")).body.job.phase), "the run", 120_000);
     s = (await api("GET", "/api/state")).body;
     expect(s.job.failure).toBeUndefined();
     expect(s.job.phase).toBe("done");
     expect(s.job.stages).toEqual({ ingest: "done", cull: "done", rank: "done", edit: "done", qc: "done", deliver: "done" });
+    expect(existsSync(`${staleHandoff}.jpg`)).toBe(false);
+    expect(existsSync(`${staleHandoff}.xmp`)).toBe(false);
     const after = (await api("GET", "/api/photos")).body.photos as any[];
     const byName = Object.fromEntries(after.map((p) => [p.name, p]));
     expect(byName["CAM-A/a3-blurry.jpg"]).toMatchObject({ state: "cut", cutReason: "quality", cutNote: "missed focus" });
@@ -215,10 +223,15 @@ describe("the five steps through the server", () => {
     expect(s.job.segments[0].label).toMatch(/^Pheras · /);
     for (const p of waiting) {
       expect(p.recipeSource).toBe("llm");
-      expect(p.recipe).toMatchObject({ exposure: 0.3, whiteBalance: { tempK: 6200, tint: 4 }, highlights: -20, shadows: 25, contrast: -8 });
+      expect(p.recipe).toMatchObject({ exposure: 0.3, whiteBalance: { shiftK: 300, shiftTint: 4 }, highlights: -20, shadows: 25, contrast: -8 });
       expect(p.preview).toBe(true);
       expect(existsSync(p.sidecar)).toBe(true);
-      expect(existsSync(p.sidecar.replace(/\.jpg$/i, ".xmp"))).toBe(true);
+      const xmp = readFileSync(p.sidecar.replace(/\.jpg$/i, ".xmp"), "utf8");
+      // The dump is JPEG: the balance shift is written relatively, and no RAW-only lens or camera profile settings appear.
+      expect(xmp).toMatch(/crs:WhiteBalance="Custom"/);
+      expect(xmp).toMatch(/crs:IncrementalTemperature="\+10"/);
+      expect(xmp).toMatch(/crs:IncrementalTint="\+4"/);
+      expect(xmp).not.toMatch(/LensProfileEnable|CameraProfile|crs:Temperature=/);
     }
     expect(byName["CAM-A/a1.jpg"].level).toBe("L1");
     expect(burst.find((p) => p.state === "awaiting-export").level).toBe("L2");
@@ -258,7 +271,8 @@ describe("the five steps through the server", () => {
     expect(zip.body.entries).toBe(3);
     expect(existsSync(zip.body.archives[0])).toBe(true);
 
-    const blurryId = byName["CAM-A/a3-blurry.jpg"].id;
+    const blurryId = byName["CAM-A/a3-blurry.jpg"].id as string;
+    expect(blurryId).toBe(cutSoonId);
     expect((await api("POST", "/api/restore", { ids: [blurryId] })).status).toBe(202);
     await until(async () => (await api("GET", "/api/photos")).body.photos.find((p: any) => p.id === blurryId).state === "awaiting-export", "the restore");
     const restored = (await api("GET", "/api/photos")).body.photos.find((p: any) => p.id === blurryId);

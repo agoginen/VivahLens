@@ -122,13 +122,22 @@ describe("prompts", () => {
     const { fetchImpl } = fakeGemini((s) => {
       const text = JSON.stringify(s.body.contents[0]!.parts);
       if (text.includes("colourist")) return { answer: { description: "Warm, soft film.", settings: { exposure: 0.5, whiteBalance: { tempK: 6000 }, contrast: -10, shadows: 20, grain: { amount: 15, size: 25, roughness: 50 } } } };
-      return { answer: { exposure: 0.35, whiteBalance: { tempK: 5800, tint: 3 }, highlights: -30, contrast: 99, notes: "lift" } };
+      if (text.includes("fixed balance")) return { answer: { exposure: 0.1, whiteBalanceShift: { kelvin: -200, tint: 0 } } };
+      if (text.includes("leave it")) return { answer: { exposure: 0.1, whiteBalanceShift: { kelvin: 0, tint: 0 }, highlights: -10 } };
+      return { answer: { exposure: 0.35, whiteBalanceShift: { kelvin: 300, tint: 3 }, highlights: -30, contrast: 99, notes: "lift" } };
     });
     const c = client(fetchImpl);
     const style = await proposeStyle(c, { references: [img(1), img(2)] });
     expect(style).toEqual({ description: "Warm, soft film.", adjustments: { contrast: -10, shadows: 20, grain: { amount: 15, size: 25, roughness: 50 } } });
+    // The model answers with a move from the camera's balance, which the recipe keeps as a shift: no invented Kelvin.
     const frame = await proposeFrameSettings(c, { frame: img(3), references: [img(1)], base: style.adjustments, description: style.description });
-    expect(frame).toEqual({ contrast: 99, shadows: 20, grain: { amount: 15, size: 25, roughness: 50 }, exposure: 0.35, whiteBalance: { tempK: 5800, tint: 3 }, highlights: -30 });
+    expect(frame).toEqual({ contrast: 99, shadows: 20, grain: { amount: 15, size: 25, roughness: 50 }, exposure: 0.35, whiteBalance: { shiftK: 300, shiftTint: 3 }, highlights: -30 });
+    // A photographer's fixed custom balance in the base stays, with the frame's shift beside it.
+    const fixed = await proposeFrameSettings(c, { frame: img(3), references: [img(1)], base: { whiteBalance: { tempK: 5200, tint: 10 } }, description: "fixed balance" });
+    expect(fixed.whiteBalance).toEqual({ tempK: 5200, tint: 10, shiftK: -200 });
+    // No move wanted: no white balance in the recipe at all, which the sidecar writes as "As Shot".
+    const kept = await proposeFrameSettings(c, { frame: img(3), references: [img(1)], base: {}, description: "leave it" });
+    expect(kept).toEqual({ exposure: 0.1, highlights: -10 });
   });
 
   it("qualityVerdict returns a bounded score and known issues", async () => {

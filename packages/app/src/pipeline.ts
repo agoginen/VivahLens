@@ -1,6 +1,8 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import {
+  cameraKey,
+  cameraName,
   clusterMatches,
   cullFromMetrics,
   defaultRole,
@@ -19,16 +21,17 @@ import {
   type FaceMatchEdge,
   type FaceObservation,
   type ImageStats,
+  type Reference as StyleReference,
   type StyleProfile,
   type VipLevel,
 } from "@vivahlens/core";
-import { parseCrsToRecipe, recipeToXmp } from "@vivahlens/adobe";
+import { asLightroomApplies, parseCrsToRecipe, readLightroomSetup, recipeToXmp, type CrsContext } from "@vivahlens/adobe";
 import type { ImagePart } from "@vivahlens/llm";
 import { judgeFrames, labelSegments, proposeFrameSettings, proposeStyle, qualityVerdict } from "@vivahlens/llm";
 import { insertXmpPacket, RAW_EXTENSIONS, scanFolder } from "@vivahlens/ingest";
 import { writeGallery } from "./gallery.js";
 import { afterThumbFile, counts, editedDir, faceFile, forLightroomDir, JobSaver, log, previewFile, referenceFile, smallFile, STAGES, thumbFile, workingName, type Job, type Photo, type StageId } from "./job.js";
-import type { Services } from "./services.js";
+import { COLLECTION_PREFIX, type Services } from "./services.js";
 import type { WorkerPool } from "./workers/pool.js";
 
 export interface PipelineDeps {
@@ -161,7 +164,7 @@ export class Pipeline {
 
       const rekognition = services.rekognition;
       if (rekognition) {
-        job.faces = { available: true, detected: 0, collectionId: `vivahlens-${job.id}` };
+        job.faces = { available: true, detected: 0, collectionId: `${COLLECTION_PREFIX}${job.id}` };
         await rekognition.createCollection(job.faces.collectionId!);
         log(job, "Faces: Amazon Rekognition (thumbnails only).");
       } else {
@@ -176,7 +179,8 @@ export class Pipeline {
           photo.width = a.width;
           photo.height = a.height;
           photo.stats = a.stats;
-          photo.camera = [a.exif.make, a.exif.model].filter(Boolean).join(" ").trim() || undefined;
+          photo.camera = cameraName(a.exif.make, a.exif.model);
+          photo.whiteBalance = a.exif.whiteBalance;
           photo.capturedAt = a.cull.time ?? (await fs.stat(photo.path).then((s) => s.mtimeMs).catch(() => undefined));
           photo.cull = { ...a.cull, id: photo.id, ...(photo.capturedAt !== undefined && { time: photo.capturedAt }) };
           if (rekognition) {
@@ -289,14 +293,15 @@ export class Pipeline {
       this.progress("style", 0, refs.length);
       log(job, `Learning the look from ${refs.length} reference photo(s) in ${folder}`);
       await fs.rm(path.join(job.output, ".vivahlens", "refs"), { recursive: true, force: true });
-      const measured: { stats: ImageStats; recipe?: EditRecipe; file: string }[] = [];
+      const measured: (StyleReference & { file: string })[] = [];
       let done = 0;
       await parallel(refs, this.deps.pool.size, signal, async (ref, index) => {
         const file = referenceFile(job.output, index);
         try {
           const r = await this.deps.pool.reference(ref, file);
           const recipe = r.xmp ? parseCrsToRecipe(r.xmp) : undefined;
-          measured.push({ stats: r.stats, file, ...(recipe && { recipe }) });
+          const setup = r.xmp ? readLightroomSetup(r.xmp) : undefined;
+          measured.push({ stats: r.stats, file, ...(recipe && { recipe }), ...(setup && { lightroom: { ...setup, ...(r.camera && { camera: r.camera }) } }) });
         } catch (err) {
           if (isAbort(err)) throw err;
           log(job, `Reference skipped: ${path.basename(ref.path)} (${(err as Error).message})`);
@@ -316,6 +321,7 @@ export class Pipeline {
       }
       job.style = profile;
       log(job, `Style learned (${profile.source}): ${profile.summary}`);
+      for (const [camera, anchor] of Object.entries(profile.lightroom?.asShot ?? {})) log(job, `Lightroom reads ${camera}'s as-shot balance as ${anchor.tempK} K / tint ${anchor.tint > 0 ? "+" : ""}${anchor.tint} (${anchor.frames} references): white-balance shifts on its RAW files can be written exactly.`);
       return profile;
     } finally {
       this.busy = false;
@@ -376,6 +382,7 @@ export class Pipeline {
       job.stages.qc = "running";
       await this.stage("edit", signal, () => this.edit(queue, signal));
       job.stages.qc = "done";
+      await this.tidyForLightroom();
       await this.stage("deliver", signal, () => this.deliver());
       job.phase = "done";
       job.deliveredAt = Date.now();
@@ -636,17 +643,61 @@ export class Pipeline {
     photo.recipeSource = "stats";
   }
 
+  /**
+   * What the sidecar for a frame needs to know besides its recipe: the file's kind, the photographer's Lightroom habits,
+   * and, for a RAW whose camera was on a fixed balance Lightroom has been seen reading, that reading.
+   */
+  private crsContext(photo: Photo): CrsContext {
+    const habits = this.job.style?.lightroom;
+    const raw = (RAW_EXTENSIONS as readonly string[]).includes(path.extname(photo.path).toLowerCase());
+    const key = cameraKey(photo.camera);
+    const anchor = raw && photo.whiteBalance === "manual" && key ? habits?.asShot?.[key] : undefined;
+    return {
+      raw,
+      ...(anchor && { asShot: { tempK: anchor.tempK, tint: anchor.tint } }),
+      ...(habits?.cameraProfile && { cameraProfile: habits.cameraProfile }),
+      ...(habits?.processVersion && { processVersion: habits.processVersion }),
+      ...(habits?.lensCorrections !== undefined && { lensCorrections: habits.lensCorrections }),
+    };
+  }
+
+  /** The recipe as Lightroom will apply it from this frame's sidecar; a white-balance shift that cannot be written is dropped and noted. */
+  private settle(photo: Photo): { recipe: EditRecipe; ctx: CrsContext } {
+    const ctx = this.crsContext(photo);
+    const applied = asLightroomApplies(photo.recipe!, ctx);
+    if (applied.dropped) {
+      photo.recipe = { ...applied.recipe, notes: applied.dropped };
+      log(this.job, `${photo.name}: ${applied.dropped}`);
+    }
+    return { recipe: photo.recipe!, ctx };
+  }
+
   private async editWithAdobe(photo: Photo, signal: AbortSignal): Promise<void> {
     const job = this.job;
     const lightroom = this.deps.services.adobe!.lightroom;
     const outFile = path.join(editedDir(job.output), `${workingName(photo)}.jpg`);
     await fs.mkdir(editedDir(job.output), { recursive: true });
-    const { xmp } = recipeToXmp(photo.recipe!);
+    const { recipe, ctx } = this.settle(photo);
+    const { xmp } = recipeToXmp(recipe, ctx);
     const bytes = await fs.readFile(photo.path);
     const jpegBytes = await lightroom.editPhoto({ bytes, fileName: path.basename(photo.path), contentType: contentTypeOf(photo.path), xmp, ...(photo.capturedAt && { captureDate: stamp(photo.capturedAt) }), signal }, "fullsize");
     await fs.writeFile(outFile, jpegBytes);
     job.costs.adobePhotos++;
     await this.finishEdited(photo, outFile, "adobe");
+  }
+
+  /**
+   * A frame this run set aside must not sit in the Lightroom hand-off from an earlier run (of this job, or of an
+   * earlier job that used the same folder): the photographer would import and edit what was cut.
+   */
+  private async tidyForLightroom(): Promise<void> {
+    const dir = forLightroomDir(this.job.output);
+    for (const p of this.job.photos) {
+      if (p.state === "awaiting-export" || p.state === "edited" || p.state === "editing") continue;
+      const base = path.join(dir, workingName(p));
+      await Promise.all([`${base}${path.extname(p.path).toLowerCase()}`, `${base}.xmp`].map((f) => fs.rm(f, { force: true })));
+      p.sidecar = undefined;
+    }
   }
 
   /** Copies the original beside an XMP with the settings; Lightroom on this computer does the rendering. */
@@ -658,14 +709,15 @@ export class Pipeline {
     const ext = path.extname(photo.path).toLowerCase();
     const copy = path.join(dir, `${base}${ext}`);
     const xmpFile = path.join(dir, `${base}.xmp`);
-    const { xmp } = recipeToXmp(photo.recipe!);
+    const { recipe, ctx } = this.settle(photo);
+    const { xmp } = recipeToXmp(recipe, ctx);
     // Lightroom reads a sidecar beside a RAW file, but for a JPEG only the packet inside the file itself.
     if (ext === ".jpg" || ext === ".jpeg") await fs.writeFile(copy, insertXmpPacket(await fs.readFile(photo.path), xmp));
     else if (!(await exists(copy))) await fs.copyFile(photo.path, copy);
     await fs.writeFile(xmpFile, xmp);
     photo.sidecar = { copy, xmp: xmpFile };
     const preview = previewFile(job.output, photo.id);
-    await this.deps.pool.preview(thumbFile(job.output, photo.id), photo.recipe!, preview).catch(() => undefined);
+    await this.deps.pool.preview(thumbFile(job.output, photo.id), recipe, preview).catch(() => undefined);
     if (await exists(preview)) photo.preview = preview;
     photo.state = "awaiting-export";
   }

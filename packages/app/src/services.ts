@@ -54,6 +54,21 @@ export function buildServices(env: NodeJS.ProcessEnv, adobe: { redirectUri: stri
   };
 }
 
+/** Every job's faces live in a collection named like this; a job deletes its own when it ends, unless the process is killed first. */
+export const COLLECTION_PREFIX = "vivahlens-";
+
+/** Deletes this app's face collections except `keep` (the live job's). Returns how many went; never throws. */
+export async function sweepCollections(rekognition: Pick<RekognitionClient, "listCollections" | "deleteCollection">, keep?: string): Promise<number> {
+  try {
+    const stale = (await rekognition.listCollections()).filter((id) => id.startsWith(COLLECTION_PREFIX) && id !== keep);
+    let removed = 0;
+    for (const id of stale) await rekognition.deleteCollection(id).then(() => removed++, () => undefined);
+    return removed;
+  } catch {
+    return 0;
+  }
+}
+
 /** Keeps the latest live check of each service, for the header pills. */
 export class ServiceMonitor {
   private status: Record<ServiceName, ServiceStatus>;

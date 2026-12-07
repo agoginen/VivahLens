@@ -363,6 +363,19 @@ function savePeople(now = false) {
 
 // ---------- Step 3: style ----------
 
+/** What the references said about the photographer's Lightroom, and what it means for the sidecars. */
+function lightroomHabits(/** @type {{cameraProfile?: string, processVersion?: string, lensCorrections?: boolean, asShot?: Record<string, {tempK: number, tint: number, frames: number}>}} */ lr) {
+  const items = [];
+  if (lr.cameraProfile) items.push(`${lr.cameraProfile} camera profile`);
+  if (lr.processVersion) items.push(`process version ${lr.processVersion}`);
+  if (lr.lensCorrections !== undefined) items.push(lr.lensCorrections ? "lens corrections on" : "lens corrections off");
+  const anchors = Object.entries(lr.asShot ?? {});
+  const wb = anchors.length
+    ? `White balance: your edits leave it As Shot, and Lightroom reads ${anchors.map(([camera, a]) => `${camera} as ${a.tempK} K / tint ${a.tint > 0 ? "+" : ""}${a.tint}`).join(", ")}; so when a frame from that camera needs a warmer or cooler balance, the sidecar can say exactly how much.`
+    : "White balance: sidecars keep the camera's own (As Shot). A frame that would need a different balance is noted for a nudge by hand, since only Lightroom knows the camera's balance in Kelvin.";
+  return h("p", { class: "hint" }, `Written into every sidecar from your Lightroom: ${items.join(", ") || "nothing beyond the sliders"}. ${wb}`);
+}
+
 function drawStep3() {
   const job = state.job;
   if (!styleForm.folder && state.settings.lastReferences) styleForm.folder = state.settings.lastReferences;
@@ -376,6 +389,7 @@ function drawStep3() {
     h("h2", {}, "Your style"),
     h("p", { class: "lead" }, "Point at a folder of finished photos you are proud of — 30 to 50 is plenty. If they were exported from Lightroom with metadata, their exact develop settings become the style; otherwise the model reads the look from the pictures. Then every frame is finished to match."),
     current ? h("p", { class: "notice ok" }, h("strong", {}, current.name), ` — ${current.summary}`) : h("p", { class: "notice" }, "No style chosen yet."),
+    current?.lightroom ? lightroomHabits(current.lightroom) : null,
     folderField({ label: "Folder of finished reference photos (JPEG)", id: "refs-folder", value: styleForm.folder, hint: "Only this folder is read, up to 80 photos. Tip: in Lightroom, export with Metadata → All so the settings travel with the files.", onChange: (v) => { styleForm.folder = v; syncStep3(); } }),
     h("div", { class: "field" }, h("label", {}, "Name this style"), h("input", { type: "text", value: styleForm.name, maxlength: 60, oninput: (/** @type {Event} */ e) => { styleForm.name = /** @type {HTMLInputElement} */ (e.target).value; syncStep3(); } })),
     h(
@@ -738,6 +752,7 @@ function openDetail(/** @type {any} */ p) {
         h("h3", {}, "Edit"),
         rows.length ? h("dl", {}, rows.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])) : h("p", { class: "hint" }, "Not edited yet."),
         p.recipeSource ? h("p", { class: "hint" }, `Settings from ${p.recipeSource === "llm" ? "the model" : p.recipeSource === "imagen" ? "Imagen" : "measured statistics"}.`) : null,
+        p.recipeNote ? h("p", { class: "notice warn" }, p.recipeNote) : null,
         j ? h("p", { class: "hint" }, `Culling judgement — sharp ${Math.round(j.sharpSubject * 100)}%, eyes ${Math.round(j.eyesOpen * 100)}%, expression ${Math.round(j.expression * 100)}%, composition ${Math.round(j.composition * 100)}%${j.technicalIssue ? ` · ${j.technicalIssue}` : ""}`) : null,
         p.eyesShut ? h("p", { class: "notice warn" }, "Rekognition: eyes shut on someone who matters.") : null,
         p.qc ? h("p", { class: p.qc.ok ? "notice ok" : "notice warn" }, `Quality check: ${p.qc.ok ? "passed" : p.qc.flags.join(", ") || "needs a look"} · style match ${p.qc.styleMatch}%${p.qc.note ? ` · ${p.qc.note}` : ""}`) : null,

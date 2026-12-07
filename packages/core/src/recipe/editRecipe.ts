@@ -12,10 +12,17 @@ const adjustments = z
   .object({
     exposure: z.number().min(-5).max(5),
     contrast: slider,
+    /**
+     * `tempK`/`tint` are absolute Lightroom values (a photographer's fixed custom balance). `shiftK`/`shiftTint` move the
+     * balance from the camera's own: they are what a per-frame judgement produces, since nobody but Lightroom knows the
+     * camera's balance in Kelvin. Both may be present; the shift is added to the absolute.
+     */
     whiteBalance: z
       .object({
         tempK: z.number().min(2000).max(50000),
         tint: z.number().min(-150).max(150),
+        shiftK: z.number().min(-3000).max(3000),
+        shiftTint: z.number().min(-150).max(150),
       })
       .partial(),
     highlights: slider,

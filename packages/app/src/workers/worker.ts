@@ -2,7 +2,7 @@ import { parentPort } from "node:worker_threads";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import jpeg from "jpeg-js";
-import { cullMetrics, imageStats, srgbToLab, VivahError, type AssetRef, type CullMetrics, type EditRecipe, type ImageStats, type Rgba } from "@vivahlens/core";
+import { cullMetrics, cameraKey, imageStats, srgbToLab, VivahError, type AssetRef, type CullMetrics, type EditRecipe, type ImageStats, type Rgba } from "@vivahlens/core";
 import { analyzePhoto, applyOrientation, downscale, readOrientation, type ExifInfo } from "@vivahlens/ingest";
 import { encodeJpeg, renderRecipe } from "@vivahlens/render";
 
@@ -77,7 +77,9 @@ async function analyze(req: Extract<WorkerRequest, { op: "analyze" }>): Promise<
   const small = downscale(decodeJpeg(thumbBytes), SMALL_EDGE);
   await writeFile(req.smallFile, encodeJpeg(small, 80));
   const time = a.exif.capturedAt ? Date.parse(a.exif.capturedAt) : undefined;
-  return { width: a.width, height: a.height, stats: a.stats, exif: a.exif, cull: cullMetrics(req.asset.id, a.gray, time !== undefined && Number.isFinite(time) ? time : undefined) };
+  // The body, not just the model: two of the same model at one wedding are two cameras.
+  const body = cameraKey(a.exif.make, a.exif.model, a.exif.bodySerial);
+  return { width: a.width, height: a.height, stats: a.stats, exif: a.exif, cull: cullMetrics(req.asset.id, a.gray, time !== undefined && Number.isFinite(time) ? time : undefined, body) };
 }
 
 async function finish(req: Extract<WorkerRequest, { op: "finish" }>): Promise<Finished> {
@@ -110,11 +112,12 @@ async function crop(req: Extract<WorkerRequest, { op: "crop" }>): Promise<void> 
   await writeFile(req.outFile, encodeJpeg(downscale({ width: w, height: h, data }, req.size), 85));
 }
 
-/** A reference photo for style learning: a small copy on disk, its measurements and any Lightroom settings it carries. */
-async function reference(req: Extract<WorkerRequest, { op: "reference" }>): Promise<{ stats: ImageStats; xmp?: string }> {
+/** A reference photo for style learning: a small copy on disk, its measurements, any Lightroom settings it carries and the camera that took it. */
+async function reference(req: Extract<WorkerRequest, { op: "reference" }>): Promise<{ stats: ImageStats; xmp?: string; camera?: string }> {
   const a = await analyzePhoto(req.asset, { thumbEdge: SMALL_EDGE });
   await writeFile(req.outFile, Buffer.from(a.thumb.dataBase64, "base64"));
-  return { stats: a.stats, ...(a.xmp && { xmp: a.xmp }) };
+  const camera = cameraKey(a.exif.make, a.exif.model);
+  return { stats: a.stats, ...(a.xmp && { xmp: a.xmp }), ...(camera && { camera }) };
 }
 
 async function handle(req: WorkerRequest): Promise<unknown> {

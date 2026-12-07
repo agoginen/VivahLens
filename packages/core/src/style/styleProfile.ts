@@ -16,6 +16,22 @@ export const StyleTargetsSchema = z.object({
 });
 export type StyleTargets = z.infer<typeof StyleTargetsSchema>;
 
+/** How the photographer's Lightroom is set up, read from the develop settings inside their finished photos. */
+export const LightroomHabitsSchema = z.object({
+  /** The camera profile most of their edits use ("Adobe Standard", "Adobe Color", "Camera Faithful"…). */
+  cameraProfile: z.string().optional(),
+  /** The process version their Lightroom writes ("15.4"); a sidecar in the same version renders the same way. */
+  processVersion: z.string().optional(),
+  /** Whether lens profile corrections are on in most of their edits. */
+  lensCorrections: z.boolean().optional(),
+  /**
+   * Lightroom's as-shot temperature and tint per camera, from edits left at "As Shot" that agree with each other: the
+   * only trustworthy anchor for writing a per-frame white-balance shift as the absolute values a RAW sidecar needs.
+   */
+  asShot: z.record(z.string(), z.object({ tempK: z.number(), tint: z.number(), frames: z.number().int().min(1) })).optional(),
+});
+export type LightroomHabits = z.infer<typeof LightroomHabitsSchema>;
+
 export const StyleProfileSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
@@ -32,6 +48,8 @@ export const StyleProfileSchema = z.object({
   source: z.enum(["xmp", "llm", "pixels", "imagen", "sample"]).optional(),
   /** For an Imagen profile: its key on the Imagen account. */
   imagenProfile: z.string().optional(),
+  /** The photographer's Lightroom setup, when the references carried it. */
+  lightroom: LightroomHabitsSchema.optional(),
 });
 export type StyleProfile = z.infer<typeof StyleProfileSchema>;
 

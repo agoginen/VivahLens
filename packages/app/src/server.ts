@@ -9,7 +9,7 @@ import { writeZip } from "@vivahlens/delivery";
 import { BrowseError, checkFolder, createFolder, listFolder, places, startFolder, type BrowseCode } from "./browse.js";
 import { counts, ENGINES, faceFile, forLightroomDir, loadJob, newJob, thumbFile, type Job, type Photo } from "./job.js";
 import { Pipeline } from "./pipeline.js";
-import { buildServices, configureProxy, estimateRun, ServiceMonitor, type Services } from "./services.js";
+import { buildServices, configureProxy, estimateRun, ServiceMonitor, sweepCollections, type Services } from "./services.js";
 import { Studio, studioDir } from "./studio.js";
 import { page } from "./ui.js";
 import { WorkerPool } from "./workers/pool.js";
@@ -94,6 +94,7 @@ const photoView = (p: Photo) => ({
   restored: p.restored === true,
   error: p.error,
   recipe: p.recipe?.adjustments,
+  recipeNote: p.recipe?.notes,
 });
 
 const jobView = (job: Job) => ({
@@ -106,7 +107,7 @@ const jobView = (job: Job) => ({
   engine: job.engine,
   people: job.people,
   segments: job.segments,
-  style: job.style && { id: job.style.id, name: job.style.name, summary: job.style.summary, source: job.style.source, references: job.style.references, imagenProfile: job.style.imagenProfile },
+  style: job.style && { id: job.style.id, name: job.style.name, summary: job.style.summary, source: job.style.source, references: job.style.references, imagenProfile: job.style.imagenProfile, lightroom: job.style.lightroom },
   referenceCount: job.references.length,
   stages: job.stages,
   progress: job.progress,
@@ -403,6 +404,10 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
   if (opts.resume) {
     const job = await loadJob(opts.resume);
     if (job) pipeline = new Pipeline(job, deps());
+  }
+  // Collections left behind by a killed process cost a little every month; the resumed job's own is kept.
+  if (!opts.skipChecks && services.rekognition) {
+    void sweepCollections(services.rekognition, pipeline?.job.faces.collectionId).then((n) => n && console.log(`Removed ${n} stale face collection(s) from earlier runs.`));
   }
   return {
     url: `http://127.0.0.1:${port}/?t=${token}`,

@@ -1,4 +1,4 @@
-import { HSL_COLORS, type EditRecipe, type HslColor, type RecipeAdjustments } from "@vivahlens/core";
+import { HSL_COLORS, type EditRecipe, type HslColor, type RecipeAdjustments, type ReferenceLightroom } from "@vivahlens/core";
 
 // Camera Raw (crs:) develop settings: how a recipe is written for Lightroom, and how a finished Lightroom photo's settings
 // are read back to learn a style from the photographer's own numbers.
@@ -59,15 +59,87 @@ function toneCurvePoints(curve: readonly { input: number; output: number }[]): s
 
 const fraction = (n: number) => String(Number(n.toFixed(6)));
 
+/** What the sidecar is for, beyond the recipe: the file's kind and the photographer's Lightroom habits. */
+export interface CrsContext {
+  /** A camera RAW (default): absolute white balance, camera profiles and lens profiles apply. A JPEG takes relative balance only. */
+  raw?: boolean;
+  /** Lightroom's as-shot temperature and tint for this frame, when known from the photographer's own "As Shot" edits of the same camera. */
+  asShot?: { tempK: number; tint: number };
+  /** "Adobe Standard", "Adobe Color", "Camera Faithful"… (RAW only). */
+  cameraProfile?: string;
+  /** Lightroom's process version to write ("15.4"); the default, "11.0", is read by every Lightroom since 7.3. */
+  processVersion?: string;
+  /** Lens profile corrections and chromatic-aberration removal; on by default for RAW, as photographers leave them. */
+  lensCorrections?: boolean;
+}
+
+/** Kelvin per unit of Lightroom's relative temperature slider for JPEGs (−100…100). Approximate; Adobe does not publish it. */
+const JPEG_K_PER_UNIT = 30;
+/** Shifts smaller than these are invisible; the camera's own balance is kept. */
+const MIN_SHIFT_K = 100;
+const MIN_SHIFT_TINT = 3;
+
+const describeShift = (shiftK: number, shiftTint: number): string => {
+  const parts: string[] = [];
+  if (Math.abs(shiftK) >= MIN_SHIFT_K) parts.push(`${Math.abs(Math.round(shiftK))} K ${shiftK > 0 ? "warmer" : "cooler"}`);
+  if (Math.abs(shiftTint) >= MIN_SHIFT_TINT) parts.push(`tint ${signed(Math.round(shiftTint))}`);
+  return parts.join(", ");
+};
+
+/**
+ * The white-balance attributes for a recipe. Lightroom stores a RAW file's balance as absolute Kelvin and tint, which only
+ * Lightroom can read off the camera; so a shift from the camera's balance is written as "Custom" only when the as-shot
+ * values are known (`ctx.asShot`), written relatively for a JPEG, and otherwise left at "As Shot" with a warning.
+ */
+export function whiteBalanceAttrs(wb: RecipeAdjustments["whiteBalance"], ctx: CrsContext, warnings: string[]): Record<string, string> {
+  const raw = ctx.raw ?? true;
+  const shiftK = wb?.shiftK ?? 0;
+  if (wb?.tempK !== undefined) {
+    const tint = (wb.tint ?? ctx.asShot?.tint ?? 0) + (wb.shiftTint ?? 0);
+    if (!raw) {
+      // A JPEG has no Kelvin: the photographer's fixed balance becomes a move from daylight.
+      return { WhiteBalance: "Custom", IncrementalTemperature: sint(clamp((wb.tempK - 5500 + shiftK) / JPEG_K_PER_UNIT, -100, 100)), IncrementalTint: sint(clamp(tint, -100, 100)) };
+    }
+    return { WhiteBalance: "Custom", Temperature: int(clamp(wb.tempK + shiftK, 2000, 50000)), Tint: sint(clamp(tint, -150, 150)) };
+  }
+  const shiftTint = (wb?.tint ?? 0) + (wb?.shiftTint ?? 0);
+  const wanted = describeShift(shiftK, shiftTint);
+  if (!wanted) return { WhiteBalance: "As Shot" };
+  if (!raw) return { WhiteBalance: "Custom", IncrementalTemperature: sint(clamp(shiftK / JPEG_K_PER_UNIT, -100, 100)), IncrementalTint: sint(clamp(shiftTint, -100, 100)) };
+  if (ctx.asShot) return { WhiteBalance: "Custom", Temperature: int(clamp(ctx.asShot.tempK + shiftK, 2000, 50000)), Tint: sint(clamp(ctx.asShot.tint + shiftTint, -150, 150)) };
+  warnings.push(`White balance ${wanted} than the camera's was wanted, but a RAW file's balance in Kelvin is known only to Lightroom, so the camera's own is kept: nudge it by hand.`);
+  return { WhiteBalance: "As Shot" };
+}
+
+/**
+ * The recipe as Lightroom will actually apply it from the sidecar: a white-balance shift that cannot be written for this
+ * file is dropped, and said, so previews and notes agree with the render.
+ */
+export function asLightroomApplies(recipe: EditRecipe, ctx: CrsContext): { recipe: EditRecipe; dropped?: string } {
+  const warnings: string[] = [];
+  whiteBalanceAttrs(recipe.adjustments.whiteBalance, ctx, warnings);
+  if (warnings.length === 0) return { recipe };
+  const { whiteBalance, ...rest } = recipe.adjustments;
+  void whiteBalance;
+  return { recipe: { ...recipe, adjustments: rest }, dropped: warnings[0] };
+}
+
 /**
  * Maps an EditRecipe to Camera Raw (crs:) develop settings, as read by Lightroom, ACR and Bridge. Only fields listed in
  * `fields` are translated (the default is everything this adapter supports).
  */
-export function compileToCrs(recipe: EditRecipe, fields: readonly string[] = SUPPORTED_FIELDS): CrsOutput {
+export function compileToCrs(recipe: EditRecipe, fields: readonly string[] = SUPPORTED_FIELDS, ctx: CrsContext = {}): CrsOutput {
   const a = recipe.adjustments;
   const use = (name: string) => fields.includes(name);
-  const out: CrsOutput = { attributes: { Version: "15.0", ProcessVersion: "11.0", HasSettings: "True" }, sequences: {}, warnings: [] };
+  const raw = ctx.raw ?? true;
+  const out: CrsOutput = { attributes: { Version: "15.0", ProcessVersion: ctx.processVersion ?? "11.0", HasSettings: "True" }, sequences: {}, warnings: [] };
   const attrs = out.attributes;
+  if (raw && ctx.cameraProfile) attrs.CameraProfile = ctx.cameraProfile;
+  if (raw && (ctx.lensCorrections ?? true)) {
+    attrs.LensProfileEnable = "1";
+    attrs.LensProfileSetup = "LensDefaults";
+    attrs.AutoLateralCA = "1";
+  }
 
   if (a.exposure !== undefined && use("exposure")) attrs.Exposure2012 = signed(a.exposure, 2);
   if (a.contrast !== undefined && use("contrast")) attrs.Contrast2012 = sint(a.contrast);
@@ -81,12 +153,7 @@ export function compileToCrs(recipe: EditRecipe, fields: readonly string[] = SUP
   if (a.texture !== undefined && use("texture")) attrs.Texture = sint(a.texture);
   if (a.dehaze !== undefined && use("dehaze")) attrs.Dehaze = sint(a.dehaze);
 
-  const wb = a.whiteBalance;
-  if (use("whiteBalance")) {
-    if (wb && (wb.tempK !== undefined || wb.tint !== undefined)) attrs.WhiteBalance = "Custom";
-    if (wb?.tempK !== undefined) attrs.Temperature = int(wb.tempK);
-    if (wb?.tint !== undefined) attrs.Tint = sint(wb.tint);
-  }
+  if (use("whiteBalance")) Object.assign(attrs, whiteBalanceAttrs(a.whiteBalance, ctx, out.warnings));
 
   if (use("hsl")) {
     for (const color of HSL_COLORS) {
@@ -173,8 +240,8 @@ export function compileToCrs(recipe: EditRecipe, fields: readonly string[] = SUP
 }
 
 /** Just the attributes: the settings that fit on the `rdf:Description` element. */
-export function compileToCrsSettings(recipe: EditRecipe, fields?: readonly string[]): Record<string, string> {
-  return compileToCrs(recipe, fields).attributes;
+export function compileToCrsSettings(recipe: EditRecipe, fields?: readonly string[], ctx?: CrsContext): Record<string, string> {
+  return compileToCrs(recipe, fields, ctx).attributes;
 }
 
 const escapeText = (v: string) => v.replace(/&/g, "&amp;").replace(/</g, "&lt;");
@@ -201,9 +268,32 @@ ${description}
 }
 
 /** The XMP develop packet for a recipe. */
-export function recipeToXmp(recipe: EditRecipe): { xmp: string; warnings: string[] } {
-  const { attributes, sequences, warnings } = compileToCrs(recipe);
+export function recipeToXmp(recipe: EditRecipe, ctx: CrsContext = {}): { xmp: string; warnings: string[] } {
+  const { attributes, sequences, warnings } = compileToCrs(recipe, SUPPORTED_FIELDS, ctx);
   return { xmp: buildXmp(attributes, sequences), warnings };
+}
+
+/**
+ * Lightroom's own bookkeeping in a finished photo's XMP: how the photographer's Lightroom was set up when they made it.
+ * Undefined when the packet carries no Camera Raw settings at all.
+ */
+export function readLightroomSetup(xmp: string): ReferenceLightroom | undefined {
+  const s = readCrsSettings(xmp);
+  if (Object.keys(s).length === 0) return undefined;
+  const num = (key: string): number | undefined => {
+    const n = Number(s[key]);
+    return s[key] !== undefined && s[key] !== "" && Number.isFinite(n) ? n : undefined;
+  };
+  const flag = (key: string): boolean | undefined => (s[key] === undefined ? undefined : s[key] === "1" || s[key] === "True");
+  const setup: ReferenceLightroom = {
+    ...(s.WhiteBalance && { whiteBalance: s.WhiteBalance }),
+    ...(num("Temperature") !== undefined && { temperature: num("Temperature") }),
+    ...(num("Tint") !== undefined && { tint: num("Tint") }),
+    ...(s.CameraProfile && { cameraProfile: s.CameraProfile }),
+    ...(s.ProcessVersion && { processVersion: s.ProcessVersion }),
+    ...(flag("LensProfileEnable") !== undefined && { lensProfile: flag("LensProfileEnable") }),
+  };
+  return Object.keys(setup).length ? setup : undefined;
 }
 
 

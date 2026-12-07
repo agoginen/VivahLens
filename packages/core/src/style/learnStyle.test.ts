@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Rgba } from "../types.js";
 import { imageStats, medianStats } from "./imageStats.js";
-import { learnStyle, SAMPLE_STYLE } from "./learnStyle.js";
+import { cameraKey, learnStyle, lightroomHabits, SAMPLE_STYLE } from "./learnStyle.js";
 import { qualityCheck, recipeFor } from "./recipeFor.js";
 
 /** A flat picture of one colour. */
@@ -69,6 +69,26 @@ describe("learnStyle", () => {
   it("refuses to learn from nothing", () => {
     expect(() => learnStyle([], { id: "x", name: "y" })).toThrow(/at least one/);
   });
+
+  it("learns the photographer's Lightroom habits: profile, lens corrections and a camera's as-shot balance when their As Shot edits agree", () => {
+    const lr = (whiteBalance: string, temperature: number, tint: number, camera = "canon eos r6") => ({ whiteBalance, temperature, tint, cameraProfile: "Adobe Standard", processVersion: "15.4", lensProfile: true, camera });
+    const habits = lightroomHabits([
+      { ...refs[0]!, lightroom: lr("As Shot", 5050, 15) },
+      { ...refs[1]!, lightroom: lr("As Shot", 5050, 15) },
+      { ...refs[2]!, lightroom: { ...lr("Custom", 4841, 12), cameraProfile: "Adobe Color", lensProfile: false } },
+      // Another body on auto balance: its readings disagree, so there is no anchor for it.
+      { ...refs[0]!, lightroom: lr("As Shot", 4300, 8, "sony ilce-7m4") },
+      { ...refs[1]!, lightroom: lr("As Shot", 5600, 20, "sony ilce-7m4") },
+    ])!;
+    expect(habits).toEqual({ cameraProfile: "Adobe Standard", processVersion: "15.4", lensCorrections: true, asShot: { "canon eos r6": { tempK: 5050, tint: 15, frames: 2 } } });
+    expect(lightroomHabits(refs)).toBeUndefined();
+    expect(cameraKey("Canon", " Canon EOS R6 ")).toBe("canon eos r6");
+    expect(cameraKey("SONY", "ILCE-7M4")).toBe("sony ilce-7m4");
+
+    const profile = learnStyle(refs.map((r, i) => ({ ...r, recipe: lrRecipe, lightroom: lr("As Shot", 5050, 15 + (i % 2)) })), { id: "x", name: "Lr" });
+    expect(profile.lightroom).toMatchObject({ cameraProfile: "Adobe Standard", asShot: { "canon eos r6": { frames: 3 } } });
+    expect(profile.summary).toMatch(/Adobe Standard profile, lens corrections on, as-shot white balance known for 1 camera/);
+  });
 });
 
 describe("recipeFor", () => {
@@ -77,7 +97,9 @@ describe("recipeFor", () => {
   it("brightens and warms a dark, cool frame toward the look, and does the opposite to a bright, warm one", () => {
     const dark = recipeFor(imageStats(flat(60, 70, 90)), warmBright).adjustments;
     expect(dark.exposure).toBeGreaterThan(0.5);
-    expect(dark.whiteBalance!.tempK!).toBeGreaterThan(5500);
+    // Warmth is a shift from the camera's balance, never an invented absolute Kelvin.
+    expect(dark.whiteBalance!.shiftK!).toBeGreaterThan(0);
+    expect(dark.whiteBalance!.tempK).toBeUndefined();
 
     const bright = recipeFor(imageStats(flat(250, 240, 230)), warmBright).adjustments;
     expect(bright.exposure).toBeLessThan(0);

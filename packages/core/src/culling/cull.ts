@@ -32,7 +32,7 @@ export interface CullOptions {
  */
 const NEAR_TIE = 0.85;
 
-type Frame = { id: string; score: number; hash: bigint; clipped: number; time?: number };
+type Frame = { id: string; score: number; hash: bigint; clipped: number; time?: number; camera?: string };
 
 /** The numbers culling needs from a frame, so a job can be culled again later without decoding its pictures again. */
 export interface CullMetrics {
@@ -44,12 +44,17 @@ export interface CullMetrics {
   /** Share of blown-out or crushed pixels. */
   clipped: number;
   time?: number;
+  /** The body that took the frame (make, model, serial). A burst is one camera's; two bodies' clocks need not agree. */
+  camera?: string;
 }
 
 /** Measures one frame for culling. */
-export function cullMetrics(id: string, image: GrayImage, time?: number): CullMetrics {
-  return { id, sharpness: laplacianVariance(image), hash: differenceHash(image).toString(16).padStart(16, "0"), clipped: clippedShare(image), ...(time !== undefined && { time }) };
+export function cullMetrics(id: string, image: GrayImage, time?: number, camera?: string): CullMetrics {
+  return { id, sharpness: laplacianVariance(image), hash: differenceHash(image).toString(16).padStart(16, "0"), clipped: clippedShare(image), ...(time !== undefined && { time }), ...(camera && { camera }) };
 }
+
+/** Two frames can be of the same burst only when they come from the same body (or the body of one is unknown). */
+const sameCamera = (a: { camera?: string }, b: { camera?: string }): boolean => a.camera === undefined || b.camera === undefined || a.camera === b.camera;
 
 /** The sharpest frame of a burst; among near-equals, the one with the least blown-out or crushed picture; then the sharper. */
 function bestOfBurst(group: readonly Frame[]): Frame {
@@ -76,7 +81,7 @@ export function groupBursts(items: readonly CullMetrics[], opts: Pick<CullOption
   const near = (a: number, b: number): boolean => {
     const ta = items[a]!.time;
     const tb = items[b]!.time;
-    return (ta === undefined || tb === undefined || Math.abs(ta - tb) <= window) && hammingDistance(hashes[a]!, hashes[b]!) <= dupDistance;
+    return sameCamera(items[a]!, items[b]!) && (ta === undefined || tb === undefined || Math.abs(ta - tb) <= window) && hammingDistance(hashes[a]!, hashes[b]!) <= dupDistance;
   };
   const groups: number[][] = [];
   items.forEach((_, index) => {
@@ -100,10 +105,10 @@ export function cullFromMetrics(items: readonly CullMetrics[], opts: CullOptions
   for (const item of items) {
     scores[item.id] = item.sharpness;
     if (item.sharpness < blurThreshold) rejected.push({ id: item.id, reason: "blurry" });
-    else sharp.push({ id: item.id, score: item.sharpness, hash: BigInt(`0x${item.hash}`), clipped: item.clipped, ...(item.time !== undefined && { time: item.time }) });
+    else sharp.push({ id: item.id, score: item.sharpness, hash: BigInt(`0x${item.hash}`), clipped: item.clipped, ...(item.time !== undefined && { time: item.time }), ...(item.camera && { camera: item.camera }) });
   }
 
-  const near = (a: Frame, b: Frame): boolean => (a.time === undefined || b.time === undefined || Math.abs(a.time - b.time) <= window) && hammingDistance(a.hash, b.hash) <= dupDistance;
+  const near = (a: Frame, b: Frame): boolean => sameCamera(a, b) && (a.time === undefined || b.time === undefined || Math.abs(a.time - b.time) <= window) && hammingDistance(a.hash, b.hash) <= dupDistance;
   const groups: Frame[][] = [];
   for (const frame of sharp) {
     const group = groups.find((g) => g.some((m) => near(m, frame)));

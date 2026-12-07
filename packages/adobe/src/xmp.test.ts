@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { EditRecipe } from "@vivahlens/core";
-import { buildXmp, compileToCrs, compileToCrsSettings, parseCrsToRecipe } from "./xmp.js";
+import { asLightroomApplies, buildXmp, compileToCrs, compileToCrsSettings, parseCrsToRecipe, readLightroomSetup, whiteBalanceAttrs } from "./xmp.js";
 
 const recipe: EditRecipe = {
   version: "1.0",
@@ -64,5 +64,58 @@ describe("parseCrsToRecipe", () => {
     const withElements = `<rdf:Description xmlns:crs="x" crs:HasSettings="True"><crs:Exposure2012>+0.50</crs:Exposure2012></rdf:Description>`;
     expect(parseCrsToRecipe(withElements)!.adjustments.exposure).toBe(0.5);
     expect(parseCrsToRecipe(`<rdf:Description xmp:Rating="4"/>`)).toBeUndefined();
+  });
+
+  it("reads how the photographer's Lightroom was set up", () => {
+    const xmp = `<rdf:Description xmlns:crs="x" crs:ProcessVersion="15.4" crs:WhiteBalance="As Shot" crs:Temperature="5050" crs:Tint="+15" crs:CameraProfile="Adobe Standard" crs:LensProfileEnable="1" crs:AutoLateralCA="1"/>`;
+    expect(readLightroomSetup(xmp)).toEqual({ whiteBalance: "As Shot", temperature: 5050, tint: 15, cameraProfile: "Adobe Standard", processVersion: "15.4", lensProfile: true });
+    expect(readLightroomSetup(`<rdf:Description xmp:Rating="4"/>`)).toBeUndefined();
+  });
+});
+
+describe("white balance in a sidecar", () => {
+  const recipeWith = (whiteBalance: EditRecipe["adjustments"]["whiteBalance"]): EditRecipe => ({ version: "1.0", assetType: "photo", adjustments: { exposure: 0.1, ...(whiteBalance && { whiteBalance }) } });
+  const attrs = (wb: EditRecipe["adjustments"]["whiteBalance"], ctx = {}) => {
+    const warnings: string[] = [];
+    return { ...whiteBalanceAttrs(wb, ctx, warnings), ...(warnings.length && { warnings }) };
+  };
+
+  it("keeps the camera's balance unless a visible shift is wanted", () => {
+    expect(attrs(undefined)).toEqual({ WhiteBalance: "As Shot" });
+    expect(attrs({ shiftK: 60, shiftTint: 2 })).toEqual({ WhiteBalance: "As Shot" });
+  });
+
+  it("writes a shift as absolute values only when Lightroom's as-shot reading of that camera is known", () => {
+    expect(attrs({ shiftK: -200, shiftTint: -3 }, { asShot: { tempK: 5050, tint: 15 } })).toEqual({ WhiteBalance: "Custom", Temperature: "4850", Tint: "+12" });
+    const unknown = attrs({ shiftK: -200 });
+    expect(unknown).toMatchObject({ WhiteBalance: "As Shot" });
+    expect(unknown.warnings![0]).toMatch(/200 K cooler .* nudge it by hand/);
+  });
+
+  it("writes a JPEG's balance relatively, since a JPEG has no Kelvin", () => {
+    expect(attrs({ shiftK: 300, shiftTint: 4 }, { raw: false })).toEqual({ WhiteBalance: "Custom", IncrementalTemperature: "+10", IncrementalTint: "+4" });
+    expect(attrs({ tempK: 6400, tint: 5 }, { raw: false })).toEqual({ WhiteBalance: "Custom", IncrementalTemperature: "+30", IncrementalTint: "+5" });
+  });
+
+  it("adds a frame's shift to a photographer's fixed custom balance", () => {
+    expect(attrs({ tempK: 5200, tint: 10, shiftK: 150, shiftTint: -2 })).toEqual({ WhiteBalance: "Custom", Temperature: "5350", Tint: "+8" });
+  });
+
+  it("drops an unwritable shift from the recipe the preview is drawn from, and says so", () => {
+    const applied = asLightroomApplies(recipeWith({ shiftK: -400 }), { raw: true });
+    expect(applied.recipe.adjustments).toEqual({ exposure: 0.1 });
+    expect(applied.dropped).toMatch(/400 K cooler/);
+    expect(asLightroomApplies(recipeWith({ shiftK: -400 }), { raw: true, asShot: { tempK: 5050, tint: 15 } })).toEqual({ recipe: recipeWith({ shiftK: -400 }) });
+  });
+
+  it("writes the photographer's profile, process version and lens corrections for a RAW, not for a JPEG", () => {
+    const raw = compileToCrsSettings(recipeWith(undefined), undefined, { cameraProfile: "Adobe Standard", processVersion: "15.4" });
+    expect(raw).toMatchObject({ ProcessVersion: "15.4", CameraProfile: "Adobe Standard", LensProfileEnable: "1", LensProfileSetup: "LensDefaults", AutoLateralCA: "1", WhiteBalance: "As Shot" });
+    const noLens = compileToCrsSettings(recipeWith(undefined), undefined, { lensCorrections: false });
+    expect(noLens.LensProfileEnable).toBeUndefined();
+    expect(noLens.ProcessVersion).toBe("11.0");
+    const jpeg = compileToCrsSettings(recipeWith(undefined), undefined, { raw: false, cameraProfile: "Adobe Standard" });
+    expect(jpeg.CameraProfile).toBeUndefined();
+    expect(jpeg.LensProfileEnable).toBeUndefined();
   });
 });

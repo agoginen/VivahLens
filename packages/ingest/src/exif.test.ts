@@ -9,7 +9,7 @@ import { loadAnalysis } from "./images.js";
 
 /** Builds a TIFF with IFD0 (Make, Model, Orientation, ExifIFD) and an Exif IFD, in either byte order. */
 function buildTiff(little: boolean, opts: { orientation?: number; magic?: number } = {}): Buffer {
-  const b = Buffer.alloc(220);
+  const b = Buffer.alloc(256);
   const w16 = (o: number, v: number) => (little ? b.writeUInt16LE(v, o) : b.writeUInt16BE(v, o));
   const w32 = (o: number, v: number) => (little ? b.writeUInt32LE(v, o) : b.writeUInt32BE(v, o));
   const entry = (o: number, tag: number, type: number, count: number, value: number) => {
@@ -30,22 +30,25 @@ function buildTiff(little: boolean, opts: { orientation?: number; magic?: number
   entry(46, 0x8769, 4, 1, 76);
   b.write("Canon\0", 62, "latin1");
   b.write("EOS R5\0", 68, "latin1");
-  // Exif IFD at 76: 6 entries (ends at 154); values from 154.
-  w16(76, 6);
-  entry(78, 0x829a, 5, 1, 154);
-  entry(90, 0x829d, 5, 1, 162);
+  // Exif IFD at 76: 8 entries (ends at 178); values from 178.
+  w16(76, 8);
+  entry(78, 0x829a, 5, 1, 178);
+  entry(90, 0x829d, 5, 1, 186);
   entry(102, 0x8827, 3, 1, 400);
-  entry(114, 0x9003, 2, 20, 170);
-  entry(126, 0x920a, 5, 1, 190);
-  entry(138, 0xa434, 2, 13, 198);
-  w32(154, 1);
-  w32(158, 250);
-  w32(162, 28);
-  w32(166, 10);
-  b.write("2026:11:20 14:30:05\0", 170, "latin1");
-  w32(190, 85);
-  w32(194, 1);
-  b.write("RF85mm F1.2L\0", 198, "latin1");
+  entry(114, 0x9003, 2, 20, 194);
+  entry(126, 0x920a, 5, 1, 214);
+  entry(138, 0xa434, 2, 13, 222);
+  entry(150, 0xa403, 3, 1, 1);
+  entry(162, 0xa431, 2, 13, 235);
+  w32(178, 1);
+  w32(182, 250);
+  w32(186, 28);
+  w32(190, 10);
+  b.write("2026:11:20 14:30:05\0", 194, "latin1");
+  w32(214, 85);
+  w32(218, 1);
+  b.write("RF85mm F1.2L\0", 222, "latin1");
+  b.write("123456789012\0", 235, "latin1");
   return b;
 }
 
@@ -63,6 +66,8 @@ describe("readExif", () => {
       iso: 400,
       focalLengthMm: 85,
       lensModel: "RF85mm F1.2L",
+      bodySerial: "123456789012",
+      whiteBalance: "manual",
       capturedAt: "2026-11-20T14:30:05",
     });
   });

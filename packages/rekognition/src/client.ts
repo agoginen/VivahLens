@@ -89,6 +89,18 @@ export class RekognitionClient {
     await this.call("ListCollections", { MaxResults: 1 });
   }
 
+  /** Every collection on the account, page by page (free of charge). */
+  async listCollections(): Promise<string[]> {
+    const ids: string[] = [];
+    let token: string | undefined;
+    do {
+      const reply = (await this.call("ListCollections", { MaxResults: 1000, ...(token && { NextToken: token }) })) as { CollectionIds?: string[]; NextToken?: string };
+      ids.push(...(reply.CollectionIds ?? []));
+      token = reply.NextToken;
+    } while (token);
+    return ids;
+  }
+
   async createCollection(collectionId: string): Promise<void> {
     try {
       await this.call("CreateCollection", { CollectionId: collectionId });

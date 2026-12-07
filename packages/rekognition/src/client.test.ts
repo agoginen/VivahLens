@@ -99,6 +99,12 @@ describe("RekognitionClient", () => {
     await expect(c.deleteCollection("a")).resolves.toBeUndefined();
   });
 
+  it("lists every collection across pages", async () => {
+    const { fetchImpl, calls } = fakeAws((call) => (call.body.NextToken ? { body: { CollectionIds: ["vivahlens-b"] } } : { body: { CollectionIds: ["vivahlens-a", "other"], NextToken: "t1" } }));
+    await expect(client(fetchImpl).listCollections()).resolves.toEqual(["vivahlens-a", "other", "vivahlens-b"]);
+    expect(calls.map((c) => c.body.NextToken)).toEqual([undefined, "t1"]);
+  });
+
   it("is absent without credentials in the environment", () => {
     expect(RekognitionClient.fromEnv({})).toBeUndefined();
     expect(RekognitionClient.fromEnv({ AWS_ACCESS_KEY_ID: "a", AWS_SECRET_ACCESS_KEY: "b" })).toBeInstanceOf(RekognitionClient);

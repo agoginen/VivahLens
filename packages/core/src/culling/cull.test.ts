@@ -58,6 +58,16 @@ describe("cullBatch", () => {
     expect(groupBursts(metrics.map((m) => ({ ...m, time: 1000 }))).map((g) => g.map((m) => m.id))).toEqual([["a", "b"]]);
   });
 
+  it("never makes a burst out of two bodies' frames: their clocks need not agree, and a burst is one camera's", () => {
+    const a = cullMetrics("a", frame({ noise: 30, seed: 1 }), 1000, "Canon EOS R6 001");
+    const b = cullMetrics("b", frame({ noise: 60, seed: 2 }), 1000, "Canon EOS R6 002");
+    expect(groupBursts([a, b]).map((g) => g.map((m) => m.id))).toEqual([["a"], ["b"]]);
+    expect(cullFromMetrics([a, b]).kept).toEqual(["a", "b"]);
+    const sameBody = { ...b, camera: a.camera };
+    expect(groupBursts([a, sameBody]).map((g) => g.map((m) => m.id))).toEqual([["a", "b"]]);
+    expect(cullFromMetrics([a, { ...b, camera: undefined }]).kept).toEqual(["b"]);
+  });
+
   it("between burst frames that are about equally sharp, keeps the one with less blown-out picture", () => {
     const blown = frame({ noise: 70, seed: 1, lift: 70 });
     const clean = frame({ noise: 60, seed: 2 });

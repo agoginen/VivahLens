@@ -11,6 +11,10 @@ export interface ExifInfo {
   capturedAt?: string;
   /** EXIF orientation (1–8) of the main image as stored in the file's own TIFF header. */
   orientation?: number;
+  /** Whether the camera balanced colour by itself ("auto") or was set by hand ("manual": a preset or a Kelvin value). */
+  whiteBalance?: "auto" | "manual";
+  /** The body's serial number, which tells two cameras of the same model apart. */
+  bodySerial?: string;
 }
 
 const TYPE_SIZE: Record<number, number> = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8 };
@@ -107,6 +111,10 @@ function readExifIfd(t: Tiff, ex: Entries, info: ExifInfo): void {
   info.iso = t.number(ex.get(0x8827));
   info.focalLengthMm = t.number(ex.get(0x920a));
   info.lensModel = t.text(ex.get(0xa434));
+  info.bodySerial = t.text(ex.get(0xa431));
+  const wb = t.number(ex.get(0xa403));
+  if (wb === 0) info.whiteBalance = "auto";
+  else if (wb === 1) info.whiteBalance = "manual";
   const taken = t.text(ex.get(0x9003));
   const m = taken && /^(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})/.exec(taken);
   if (m) info.capturedAt = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}`;

@@ -50,8 +50,12 @@ export function renderRecipe(source: Rgba, recipe: EditRecipe, opts: RenderOptio
 
   const wb = a.whiteBalance;
   const stops = a.exposure ?? 0;
-  if (wb?.tempK !== undefined || wb?.tint || stops) {
-    const [r, g, b] = whiteBalanceGains(wb?.tempK, wb?.tint, opts.asShotTempK ?? DEFAULT_AS_SHOT_K);
+  const asShot = opts.asShotTempK ?? DEFAULT_AS_SHOT_K;
+  // An absolute temperature is a move from the as-shot one; a shift moves from wherever the balance is (absolute or as shot).
+  const tempK = wb?.tempK !== undefined || wb?.shiftK ? (wb.tempK ?? asShot) + (wb.shiftK ?? 0) : undefined;
+  const tint = (wb?.tint ?? 0) + (wb?.shiftTint ?? 0);
+  if (tempK !== undefined || tint || stops) {
+    const [r, g, b] = whiteBalanceGains(tempK, tint || undefined, asShot);
     const gain = 2 ** stops;
     applyGains(px, r * gain, g * gain, b * gain);
   }
