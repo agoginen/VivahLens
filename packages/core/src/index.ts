@@ -5,6 +5,7 @@ export * from "./recipe/editRecipe.js";
 export * from "./recipe/hash.js";
 export * from "./culling/metrics.js";
 export * from "./culling/cull.js";
+export * from "./culling/clocks.js";
 export * from "./style/styleProfile.js";
 export * from "./style/profileFromRecipes.js";
 export * from "./style/imageStats.js";

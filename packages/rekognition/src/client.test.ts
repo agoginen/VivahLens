@@ -105,6 +105,13 @@ describe("RekognitionClient", () => {
     expect(calls.map((c) => c.body.NextToken)).toEqual([undefined, "t1"]);
   });
 
+  it("searches the collection with a picture of someone", async () => {
+    const { fetchImpl, calls } = fakeAws(() => ({ body: { FaceMatches: [{ Similarity: 96.5, Face: { FaceId: "f9", ExternalImageId: "p12" } }, { Similarity: 88, Face: {} }] } }));
+    await expect(client(fetchImpl).searchFacesByImage({ collectionId: "c", bytes: new Uint8Array([1, 2, 3]) })).resolves.toEqual([{ faceId: "f9", similarity: 96.5, externalImageId: "p12" }]);
+    expect(calls[0]!.target).toBe("SearchFacesByImage");
+    expect(calls[0]!.body).toMatchObject({ CollectionId: "c", FaceMatchThreshold: 85, Image: { Bytes: Buffer.from([1, 2, 3]).toString("base64") } });
+  });
+
   it("is absent without credentials in the environment", () => {
     expect(RekognitionClient.fromEnv({})).toBeUndefined();
     expect(RekognitionClient.fromEnv({ AWS_ACCESS_KEY_ID: "a", AWS_SECRET_ACCESS_KEY: "b" })).toBeInstanceOf(RekognitionClient);

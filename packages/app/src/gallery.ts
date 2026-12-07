@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { WatermarkPosition } from "@vivahlens/delivery";
-import { delivered, galleryDir, type Job, type Photo } from "./job.js";
+import { delivered, galleryDir, timeOf, type Job } from "./job.js";
 import type { WorkerPool } from "./workers/pool.js";
 
 /**
@@ -56,7 +56,7 @@ export async function writeGallery(job: Job, deps: GalleryDeps, flags: { remake?
       thumb: `thumbs/${p.id}.jpg`,
       ...(opts.fullSizeLinks !== false && { full: `../edited/${path.basename(p.edited.file)}` }),
       segment: p.segment ?? 0,
-      time: timeOf(p),
+      time: timeOf(p, job),
     });
   }
   // Frames no longer delivered (unapproved, flagged, rejected) leave the gallery folder too.
@@ -73,9 +73,6 @@ export async function writeGallery(job: Job, deps: GalleryDeps, flags: { remake?
   await fs.writeFile(path.join(dir, "index.html"), page(data));
   return path.join(dir, "index.html");
 }
-
-/** The frame's time with its camera's clock offset applied (see `job.cameras`). */
-export const timeOf = (p: Photo, job?: Job): number => (p.capturedAt ?? 0) + (job?.cameras?.find((c) => c.key === p.cull?.camera)?.offsetMs ?? 0);
 
 async function stale(copy: string, source: string): Promise<boolean> {
   try {

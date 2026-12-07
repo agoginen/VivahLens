@@ -54,6 +54,10 @@ function fakeRekognition() {
       const matches = [...indexed].filter((f) => f !== body.FaceId && who(f) === who(body.FaceId!)).map((f) => ({ Similarity: 97, Face: { FaceId: f } }));
       return json({ FaceMatches: matches });
     }
+    if (target === "SearchFacesByImage") {
+      // Any picture handed in "shows" the CAM-A person.
+      return json({ FaceMatches: [...indexed].filter((f) => /p0?[123]$/.test(f)).map((f) => ({ Similarity: 95, Face: { FaceId: f } })) });
+    }
     return json({});
   }) as typeof fetch;
   return { client: new RekognitionClient({ region: "us-east-1", credentials: { accessKeyId: "a", secretAccessKey: "b" }, fetch: fetchImpl, sleep: async () => undefined }), calls };
@@ -185,13 +189,43 @@ describe("the five steps through the server", () => {
     expect(rek.calls.filter((c) => c === "IndexFaces")).toHaveLength(6);
     expect(rek.calls.filter((c) => c === "SearchFaces")).toHaveLength(5);
 
-    // Step 2: two people, the most photographed first with the event's roles; each photo knows who is in it.
-    expect(s.job.people.map((p: any) => [p.label, p.level, p.count])).toEqual([["Bride", "L1", 3], ["Groom", "L1", 2]]);
+    // Step 2: two people, most photographed first, neutral names with a suggested role from the faces (ages 24–32, one woman, one man).
+    expect(s.job.people.map((p: any) => [p.label, p.level, p.count, p.suggestion, p.age, p.gender])).toEqual([
+      ["Person 1", "L1", 3, { label: "Bride", level: "L1" }, 28, "female"],
+      ["Person 2", "L1", 2, { label: "Groom", level: "L1" }, 28, "male"],
+    ]);
     expect(existsSync(path.join(s.job.output, ".vivahlens", "faces", "person1.jpg"))).toBe(true);
+    expect(s.job.people[0].samples.map((x: any) => x.photoId).sort()).toEqual(["p1", "p2", "p3"]);
+    expect(existsSync(path.join(s.job.output, ".vivahlens", "faces", "person1-s2.jpg"))).toBe(true);
+    // The dump has one body (the test photos carry no camera data), so there is nothing to line up.
+    expect(s.job.cameras).toEqual([]);
     const photos = (await api("GET", "/api/photos")).body.photos as any[];
     expect(photos.find((p) => p.name === "CAM-B/b1.jpg").people).toEqual(["person2"]);
     expect((await api("POST", "/api/people", { people: [{ id: "person2", label: "Groom's mother", level: "L2" }] })).status).toBe(200);
     expect((await api("GET", "/api/state")).body.job.people[1]).toMatchObject({ label: "Groom's mother", level: "L2" });
+
+    // Not the same person: one face leaves a card; merging puts it back.
+    const split = await api("POST", "/api/people/split", { personId: "person1", photoId: "p3" });
+    expect(split.body.job.people.map((p: any) => [p.id, p.count])).toEqual([["person1", 2], ["person2", 2], ["person3", 1]]);
+    expect((await api("GET", "/api/photos")).body.photos.find((p: any) => p.id === "p3").people).toEqual(["person3"]);
+    const merged = await api("POST", "/api/people/merge", { ids: ["person1", "person3"] });
+    expect(merged.body.job.people.map((p: any) => [p.id, p.count])).toEqual([["person1", 3], ["person2", 2]]);
+    // Finding someone from a photo: the fake matches the CAM-A faces, which are person1's; the card takes the name given.
+    const found = await api("POST", "/api/people/find", { file: path.join(dump, "CAM-A", "a1.jpg"), label: "Priya" });
+    expect(found.status).toBe(200);
+    expect(found.body).toMatchObject({ id: "person1", count: 3 });
+    expect(found.body.state.job.people[0]).toMatchObject({ label: "Priya", fromPhoto: true });
+    expect(rek.calls).toContain("SearchFacesByImage");
+
+    // How much to keep: the preview before the run, and a target that scales the shares.
+    const before = (await api("GET", "/api/state")).body.keepPreview;
+    expect(before).toMatchObject({ total: { details: 1 }, kept: { L1: before.total.L1, details: 1 } });
+    const tooLow = await api("POST", "/api/keep", { target: 1 });
+    expect(tooLow.body.preview.unmet).toMatch(/cannot be met/);
+    expect(tooLow.body.preview.share).toEqual({ L2: 0, L3: 0, guest: 0 });
+    const everything = await api("POST", "/api/keep", { target: 1000 });
+    expect(everything.body.preview.share).toEqual({ L2: 1, L3: 1, guest: 1 });
+    expect((await api("POST", "/api/keep", { share: { L2: 0.75, L3: 0.5, guest: 0.25 } })).body.preview.share).toEqual({ L2: 0.75, L3: 0.5, guest: 0.25 });
 
     // Step 3: the model reads the look from the references (they carry no Lightroom settings).
     const learned = await api("POST", "/api/style", { mode: "folder", folder: refs, name: "Warm test", save: true });
@@ -320,8 +354,9 @@ describe("the five steps through the server", () => {
     expect(second.body.job.costs).toEqual({ rekognitionCalls: 0, llmCalls: 0, llmInputTokens: 0, llmOutputTokens: 0, imagenPhotos: 0, adobePhotos: 0 });
     await until(async () => (await api("GET", "/api/state")).body.job.phase === "scanned", "the second scan", 90_000);
     const secondCosts = (await api("GET", "/api/state")).body.job.costs;
-    // The same dump, the same work: the same spend, not the first job's plus this one's.
-    expect(secondCosts.rekognitionCalls).toBe(spent.rekognitionCalls);
+    // The same dump: one CreateCollection, six IndexFaces, five SearchFaces — and not the first job's calls on top.
+    expect(secondCosts.rekognitionCalls).toBe(12);
+    expect(spent.rekognitionCalls).toBe(13); // the first job also searched by image once
     expect(secondCosts.llmCalls).toBe(0);
     await api("POST", "/api/reset", {});
   }, 240_000);

@@ -16,6 +16,8 @@ export interface Settings {
   lastOutput?: string;
   lastReferences?: string;
   lastStyleId?: string;
+  /** Jobs opened lately, newest first (at most ten). */
+  recentJobs?: { output: string; input: string; eventType: string; openedAt: number }[];
   /** The client gallery: studio name, watermark, web size. */
   gallery?: { studioName?: string; watermark?: { file: string; position?: "bottom-right" | "bottom-left" | "top-right" | "top-left" | "center"; opacity?: number }; webEdgePx?: number; fullSizeLinks?: boolean };
 }
@@ -54,6 +56,13 @@ export class Studio {
     const next = { ...(await this.settings()), ...patch };
     await fs.mkdir(this.dir, { recursive: true });
     await fs.writeFile(path.join(this.dir, "settings.json"), JSON.stringify(next, null, 2));
+  }
+
+  /** Puts a job at the top of the recent list (one entry per output folder, ten at most) and remembers its folders. */
+  async rememberJob(job: { output: string; input: string; eventType: string }): Promise<void> {
+    const current = await this.settings();
+    const rest = (current.recentJobs ?? []).filter((j) => j.output !== job.output);
+    await this.remember({ lastInput: job.input, lastOutput: job.output, recentJobs: [{ ...job, openedAt: Date.now() }, ...rest].slice(0, 10) });
   }
 
   async styles(): Promise<SavedStyle[]> {

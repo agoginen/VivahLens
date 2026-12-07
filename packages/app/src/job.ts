@@ -44,6 +44,10 @@ export interface PhotoFace {
   smile?: boolean;
   /** Degrees; large values mean the face is turned away. */
   yaw?: number;
+  /** The face service's age estimate. */
+  ageLow?: number;
+  ageHigh?: number;
+  gender?: "male" | "female";
 }
 
 /** What the model said about a frame when culling. */
@@ -114,6 +118,15 @@ export interface Person {
   count: number;
   /** Face crop, as a file under the job folder. */
   thumb: string;
+  /** More face crops from other photos, so the identity can be checked: `{ file, photoId, faceId }`. */
+  samples?: { file: string; photoId: string; faceId?: string }[];
+  /** Median of the faces' age estimates and their majority gender, when the face service gave them. */
+  age?: number;
+  gender?: "male" | "female";
+  /** The role the faces and the counts suggest; the photographer accepts it or types a name. */
+  suggestion?: { label: string; level: VipLevel };
+  /** Added by hand from a photo of the person, not found by clustering. */
+  fromPhoto?: boolean;
 }
 
 export interface Segment {
@@ -275,6 +288,12 @@ export class JobSaver {
     this.timer.unref?.();
   }
 
+  /** Marks the job changed and writes it now. */
+  async save(): Promise<void> {
+    this.touch();
+    return this.flush();
+  }
+
   /** Writes now, waiting for any write in progress. */
   async flush(): Promise<void> {
     if (this.timer) {
@@ -324,6 +343,9 @@ export async function loadJob(output: string): Promise<Job | undefined> {
 
 /** A frame the client gets: finished, approved by the photographer, and not waiting for a retoucher. */
 export const delivered = (p: Photo): boolean => p.state === "edited" && p.approved === true && !p.retouch;
+
+/** The frame's capture time with its camera's clock offset applied (see `Job.cameras`). */
+export const timeOf = (p: Photo, job?: Pick<Job, "cameras">): number => (p.capturedAt ?? 0) + (job?.cameras?.find((c) => c.key === p.cull?.camera)?.offsetMs ?? 0);
 
 /** Counts the page shows. */
 export function counts(job: Job) {

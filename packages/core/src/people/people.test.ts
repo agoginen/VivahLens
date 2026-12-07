@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { suggestClockOffsets, type ClockFrame } from "../culling/clocks.js";
 import { clusterMatches, type FaceObservation } from "./cluster.js";
-import { defaultRole, frameLevel, selectForLevel } from "./vip.js";
+import { defaultRole, frameLevel, selectForLevel, suggestRoles } from "./vip.js";
 
 const face = (faceId: string, photoId: string, extra: Partial<FaceObservation> = {}): FaceObservation => ({ faceId, photoId, box: [0.1, 0.1, 0.2, 0.3], confidence: 99, ...extra });
 
@@ -38,7 +39,7 @@ describe("VIP rules", () => {
     expect(frameLevel(["L1", "L3"])).toBe("L1");
   });
 
-  it("keeps everything for L1 and only the strongest frames for guests", () => {
+  it("keeps everything for L1 and only the strongest frames for guests, by the shares given", () => {
     expect(selectForLevel("L1", 0)).toBe(true);
     expect(selectForLevel("L2", 0.2)).toBe(false);
     expect(selectForLevel("L2", 0.3)).toBe(true);
@@ -46,5 +47,70 @@ describe("VIP rules", () => {
     expect(selectForLevel("L3", 0.6)).toBe(true);
     expect(selectForLevel("guest", 0.7)).toBe(false);
     expect(selectForLevel("guest", 0.8)).toBe(true);
+    // The photographer's own shares: keep every guest frame, only the top tenth of L3.
+    expect(selectForLevel("guest", 0, { L2: 1, L3: 0.1, guest: 1 })).toBe(true);
+    expect(selectForLevel("L3", 0.85, { L2: 1, L3: 0.1, guest: 1 })).toBe(false);
+    expect(selectForLevel("L3", 0.95, { L2: 1, L3: 0.1, guest: 1 })).toBe(true);
+  });
+
+  it("suggests roles that respect age and gender: no child is a parent, the couple are the most photographed adults", () => {
+    const wedding = suggestRoles("wedding", [
+      { id: "a", count: 40, age: 28, gender: "female" },
+      { id: "b", count: 35, age: 30, gender: "male" },
+      { id: "c", count: 20, age: 6 },
+      { id: "d", count: 18, age: 58, gender: "female" },
+      { id: "e", count: 15, age: 61, gender: "male" },
+      { id: "f", count: 12, age: 27 },
+    ]);
+    expect(wedding.get("a")).toEqual({ label: "Bride", level: "L1" });
+    expect(wedding.get("b")).toEqual({ label: "Groom", level: "L1" });
+    expect(wedding.get("c")).toEqual({ label: "Child", level: "L3" });
+    expect(wedding.get("d")).toEqual({ label: "Mother", level: "L2" });
+    expect(wedding.get("e")).toEqual({ label: "Father", level: "L2" });
+    expect(wedding.get("f")).toEqual({ label: "Family or friend", level: "L2" });
+
+    // Without genders the couple get neutral names; without ages nobody is called a parent.
+    const unknown = suggestRoles("wedding", [{ id: "a", count: 40 }, { id: "b", count: 35 }, { id: "c", count: 20 }]);
+    expect(unknown.get("a")).toEqual({ label: "Partner 1", level: "L1" });
+    expect(unknown.get("c")).toEqual({ label: "Family or friend", level: "L2" });
+
+    // A birthday: the star may be a toddler, and the toddler's siblings are not its parents.
+    const birthday = suggestRoles("birthday", [
+      { id: "star", count: 30, age: 4 },
+      { id: "sib", count: 22, age: 3 },
+      { id: "mum", count: 12, age: 33, gender: "female" },
+    ]);
+    expect(birthday.get("star")).toEqual({ label: "Birthday person", level: "L1" });
+    expect(birthday.get("sib")).toEqual({ label: "Child", level: "L3" });
+    expect(birthday.get("mum")).toEqual({ label: "Mother", level: "L2" });
+  });
+});
+
+describe("camera clocks", () => {
+  it("finds the offset that lines up the same people's appearances on two bodies, and says how many agreed", () => {
+    const skew = 58 * 60_000;
+    const frames: ClockFrame[] = [];
+    // The main body shoots the couple and a parent through the day; the second body shoots the same moments 58 minutes "late".
+    for (let i = 0; i < 12; i++) {
+      const t = Date.UTC(2026, 1, 14, 10, 0) + i * 7 * 60_000;
+      frames.push({ camera: "A", time: t, persons: i % 3 === 0 ? ["bride", "mother"] : ["bride", "groom"] });
+      if (i % 2 === 0) frames.push({ camera: "B", time: t + 20_000 - skew, persons: i % 3 === 0 ? ["mother", "bride"] : ["bride", "groom"] });
+    }
+    frames.push({ camera: "A", time: Date.UTC(2026, 1, 14, 12, 0), persons: [] });
+    const [b] = suggestClockOffsets(frames);
+    expect(b!.camera).toBe("B");
+    expect(Math.abs(b!.offsetMs - (skew - 20_000))).toBeLessThanOrEqual(60_000);
+    expect(b!.persons).toBeGreaterThanOrEqual(2);
+    expect(b!.agreement).toBe(1);
+  });
+
+  it("suggests nothing without enough shared people", () => {
+    const frames: ClockFrame[] = [
+      { camera: "A", time: 1000, persons: ["x"] },
+      { camera: "A", time: 2000, persons: ["x"] },
+      { camera: "B", time: 1500, persons: ["x"] },
+    ];
+    expect(suggestClockOffsets(frames)).toEqual([]);
+    expect(suggestClockOffsets(frames.filter((f) => f.camera === "A"))).toEqual([]);
   });
 });

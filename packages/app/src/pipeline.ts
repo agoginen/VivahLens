@@ -5,7 +5,7 @@ import {
   cameraName,
   clusterMatches,
   cullFromMetrics,
-  defaultRole,
+  DEFAULT_KEEP_SHARE,
   EVENT_PARTS,
   frameLevel,
   groupBursts,
@@ -15,12 +15,15 @@ import {
   recipeFor,
   SAMPLE_STYLE,
   selectForLevel,
+  suggestClockOffsets,
+  suggestRoles,
   VivahError,
   type AssetRef,
   type EditRecipe,
   type FaceMatchEdge,
   type FaceObservation,
   type ImageStats,
+  type KeepShare,
   type Reference as StyleReference,
   type StyleProfile,
   type VipLevel,
@@ -28,9 +31,9 @@ import {
 import { asLightroomApplies, parseCrsToRecipe, readLightroomSetup, recipeToXmp, type CrsContext } from "@vivahlens/adobe";
 import type { ImagePart } from "@vivahlens/llm";
 import { judgeFrames, labelSegments, proposeFrameSettings, proposeStyle, qualityVerdict } from "@vivahlens/llm";
-import { insertXmpPacket, RAW_EXTENSIONS, scanFolder } from "@vivahlens/ingest";
+import { analyzePhoto, insertXmpPacket, RAW_EXTENSIONS, scanFolder } from "@vivahlens/ingest";
 import { writeGallery, type GalleryOptions } from "./gallery.js";
-import { afterThumbFile, counts, delivered, editedDir, faceFile, forLightroomDir, JobSaver, log, previewFile, referenceFile, smallFile, STAGES, thumbFile, workingName, type Job, type Photo, type PhotoKind, type StageId } from "./job.js";
+import { afterThumbFile, counts, delivered, editedDir, faceFile, forLightroomDir, JobSaver, log, previewFile, referenceFile, smallFile, STAGES, thumbFile, timeOf, workingName, type Job, type Photo, type PhotoKind, type StageId } from "./job.js";
 import { COLLECTION_PREFIX, type Services } from "./services.js";
 import type { WorkerPool } from "./workers/pool.js";
 
@@ -41,6 +44,18 @@ export interface PipelineDeps {
   gallery?: () => Promise<GalleryOptions | undefined>;
 }
 
+/** What the keep rules would leave, per level and kind. */
+export interface KeepPreview {
+  /** Usable, non-duplicate frames. */
+  frames: number;
+  duplicates: number;
+  unusable: number;
+  total: Record<VipLevel | "details", number>;
+  kept: Record<VipLevel | "details", number>;
+  keep: number;
+  share: KeepShare;
+}
+
 /** How many cloud calls go out at once, per service. */
 const CLOUD_CONCURRENCY = 10;
 const ADOBE_CONCURRENCY = 3;
@@ -48,7 +63,7 @@ const ADOBE_CONCURRENCY = 3;
 const JUDGE_BATCH = 8;
 /** People with fewer photos than this are not offered as cards. */
 const MIN_PERSON_PHOTOS = 2;
-const MAX_PEOPLE = 16;
+const MAX_PEOPLE = 40;
 /** A gap this long between frames starts a new part of the day. */
 const SEGMENT_GAP_MS = 40 * 60_000;
 /** Thumbnails sent when labelling the parts of the day. */
@@ -196,33 +211,8 @@ export class Pipeline {
       let done = 0;
       await parallel(job.photos, Math.max(pool.size, CLOUD_CONCURRENCY), signal, async (photo) => {
         try {
-          const a = await pool.analyze(asset(photo), thumbFile(job.output, photo.id), smallFile(job.output, photo.id));
-          photo.width = a.width;
-          photo.height = a.height;
-          photo.stats = a.stats;
-          photo.camera = cameraName(a.exif.make, a.exif.model);
-          photo.whiteBalance = a.exif.whiteBalance;
-          photo.capturedAt = a.cull.time ?? (await fs.stat(photo.path).then((s) => s.mtimeMs).catch(() => undefined));
-          photo.cull = { ...a.cull, id: photo.id, ...(photo.capturedAt !== undefined && { time: photo.capturedAt }) };
-          if (rekognition) {
-            const found = await rekognition.indexFaces({ collectionId: job.faces.collectionId!, bytes: await fs.readFile(thumbFile(job.output, photo.id)), externalImageId: photo.id });
-            photo.faces = found.map((f) => {
-              const d = f.detail;
-              const box: [number, number, number, number] = [d.BoundingBox.Left, d.BoundingBox.Top, d.BoundingBox.Width, d.BoundingBox.Height];
-              faces.push({ faceId: f.faceId, photoId: photo.id, box, confidence: d.Confidence ?? 0 });
-              return {
-                faceId: f.faceId,
-                box,
-                confidence: d.Confidence ?? 0,
-                ...(d.EyesOpen && { eyesOpen: d.EyesOpen.Value, eyesOpenConfidence: d.EyesOpen.Confidence }),
-                ...(d.Quality?.Sharpness !== undefined && { sharpness: d.Quality.Sharpness }),
-                ...(d.Quality?.Brightness !== undefined && { brightness: d.Quality.Brightness }),
-                ...(d.Smile && { smile: d.Smile.Value }),
-                ...(d.Pose?.Yaw !== undefined && { yaw: d.Pose.Yaw }),
-              };
-            });
-            job.faces.detected += found.length;
-          }
+          const found = await this.analyzeOne(photo);
+          faces.push(...found);
         } catch (err) {
           if (isAbort(err) || fatal(err)) throw err;
           photo.state = "failed";
@@ -237,10 +227,10 @@ export class Pipeline {
         this.progress("faces", 0, faces.length);
         await this.groupPeople(faces, signal);
       }
+      this.describeCameras();
       job.stages.ingest = "done";
       job.phase = "scanned";
-      const cameras = new Set(job.photos.map((p) => p.camera).filter(Boolean));
-      log(job, `${job.photos.length} files from ${cameras.size || 1} camera(s); ${job.faces.detected} faces, ${job.people.length} people.`);
+      log(job, `${job.photos.length} files from ${job.cameras?.length || 1} camera(s); ${job.faces.detected} faces, ${job.people.length} people.`);
     } catch (err) {
       this.failed(err, "ingest");
     } finally {
@@ -249,6 +239,63 @@ export class Pipeline {
       this.busy = false;
       await this.saver.flush();
     }
+  }
+
+  /** Reads one photo: thumbnails, measurements, metadata, and its faces into the collection. Returns the faces found. */
+  private async analyzeOne(photo: Photo): Promise<FaceObservation[]> {
+    const job = this.job;
+    const { pool, services } = this.deps;
+    const a = await pool.analyze(asset(photo), thumbFile(job.output, photo.id), smallFile(job.output, photo.id));
+    photo.width = a.width;
+    photo.height = a.height;
+    photo.stats = a.stats;
+    photo.camera = cameraName(a.exif.make, a.exif.model);
+    photo.whiteBalance = a.exif.whiteBalance;
+    photo.capturedAt = a.cull.time ?? (await fs.stat(photo.path).then((s) => s.mtimeMs).catch(() => undefined));
+    photo.cull = { ...a.cull, id: photo.id, ...(photo.capturedAt !== undefined && { time: photo.capturedAt }) };
+    photo.error = undefined;
+    if (photo.state === "failed") photo.state = "pending";
+    const faces: FaceObservation[] = [];
+    if (services.rekognition && job.faces.collectionId) {
+      const found = await services.rekognition.indexFaces({ collectionId: job.faces.collectionId, bytes: await fs.readFile(thumbFile(job.output, photo.id)), externalImageId: photo.id });
+      photo.faces = found.map((f) => {
+        const d = f.detail;
+        const box: [number, number, number, number] = [d.BoundingBox.Left, d.BoundingBox.Top, d.BoundingBox.Width, d.BoundingBox.Height];
+        faces.push({ faceId: f.faceId, photoId: photo.id, box, confidence: d.Confidence ?? 0 });
+        return {
+          faceId: f.faceId,
+          box,
+          confidence: d.Confidence ?? 0,
+          ...(d.EyesOpen && { eyesOpen: d.EyesOpen.Value, eyesOpenConfidence: d.EyesOpen.Confidence }),
+          ...(d.Quality?.Sharpness !== undefined && { sharpness: d.Quality.Sharpness }),
+          ...(d.Quality?.Brightness !== undefined && { brightness: d.Quality.Brightness }),
+          ...(d.Smile && { smile: d.Smile.Value }),
+          ...(d.Pose?.Yaw !== undefined && { yaw: d.Pose.Yaw }),
+          ...(d.AgeRange && { ageLow: d.AgeRange.Low, ageHigh: d.AgeRange.High }),
+          ...(d.Gender && d.Gender.Confidence >= 80 && { gender: d.Gender.Value === "Female" ? ("female" as const) : ("male" as const) }),
+        };
+      });
+      job.faces.detected += found.length;
+    }
+    return faces;
+  }
+
+  /** The bodies that shot the dump, with their time ranges; offsets already chosen are kept, suggestions are refreshed. */
+  private describeCameras(): void {
+    const job = this.job;
+    const previous = new Map((job.cameras ?? []).map((c) => [c.key, c]));
+    const groups = new Map<string, Photo[]>();
+    for (const p of job.photos) if (p.cull?.camera) groups.set(p.cull.camera, [...(groups.get(p.cull.camera) ?? []), p]);
+    const suggestions = new Map(suggestClockOffsets(job.photos.flatMap((p) => (p.cull?.camera && p.capturedAt ? [{ camera: p.cull.camera, time: p.capturedAt, persons: [...new Set((p.faces ?? []).flatMap((f) => (f.personId ? [f.personId] : [])))] }] : []))).map((s) => [s.camera, s]));
+    job.cameras = [...groups.entries()]
+      .sort((a, b) => b[1].length - a[1].length)
+      .map(([key, photos]) => {
+        const times = photos.flatMap((p) => (p.capturedAt ? [p.capturedAt] : []));
+        const serial = key.split(" ").pop();
+        const name = photos[0]!.camera ? `${photos[0]!.camera}${groups.size > 1 && serial && !photos[0]!.camera.toLowerCase().endsWith(serial) ? ` · ${serial}` : ""}` : key;
+        const s = suggestions.get(key);
+        return { key, name, frames: photos.length, ...(times.length && { from: Math.min(...times), to: Math.max(...times) }), offsetMs: previous.get(key)?.offsetMs ?? 0, ...(s && { suggestion: { offsetMs: s.offsetMs, persons: s.persons, agreement: Math.round(s.agreement * 100) / 100 } }) };
+      });
   }
 
   /** Turns the faces seen during the scan into people cards: match every usable face against the collection, join the matches. */
@@ -269,22 +316,164 @@ export class Pipeline {
       this.progress("faces", ++done, usable.length);
     });
     const clusters = clusterMatches(faces, edges);
-    const byFace = new Map(faces.map((f) => [f.faceId, f]));
     job.people = [];
     let rank = 0;
     for (const cluster of clusters) {
       if (cluster.photoIds.length < MIN_PERSON_PHOTOS || rank >= MAX_PEOPLE) break;
       const id = `person${rank + 1}`;
-      const role = defaultRole(job.eventType, rank);
-      // The clearest face of this person: the biggest, then the most confident.
-      const best = cluster.faceIds.map((f) => byFace.get(f)!).sort((a, b) => b.box[2] * b.confidence - a.box[2] * a.confidence)[0]!;
-      const thumb = faceFile(job.output, id);
-      await this.deps.pool.crop(thumbFile(job.output, best.photoId), thumb, best.box).catch(() => undefined);
       const members = new Set(cluster.faceIds);
       for (const photo of job.photos) for (const face of photo.faces ?? []) if (face.faceId && members.has(face.faceId)) face.personId = id;
-      job.people.push({ id, label: role.label, level: role.level, count: cluster.photoIds.length, thumb });
+      job.people.push({ id, label: `Person ${rank + 1}`, level: "guest", count: cluster.photoIds.length, thumb: faceFile(job.output, id) });
       rank++;
     }
+    await this.describePeople();
+  }
+
+  /** Counts, face crops, age and gender, and a suggested role for every card, from the faces that carry its id. */
+  private async describePeople(): Promise<void> {
+    const job = this.job;
+    for (const person of job.people) {
+      const faces = job.photos.flatMap((p) => (p.faces ?? []).flatMap((f) => (f.personId === person.id ? [{ photo: p, face: f }] : [])));
+      person.count = new Set(faces.map((x) => x.photo.id)).size;
+      const ages = faces.flatMap((x) => (x.face.ageLow !== undefined && x.face.ageHigh !== undefined ? [(x.face.ageLow + x.face.ageHigh) / 2] : [])).sort((a, b) => a - b);
+      person.age = ages.length ? Math.round(ages[ages.length >> 1]!) : undefined;
+      const genders = faces.flatMap((x) => (x.face.gender ? [x.face.gender] : []));
+      const female = genders.filter((g) => g === "female").length;
+      person.gender = genders.length >= 1 && female / genders.length >= 0.7 ? "female" : genders.length >= 1 && female / genders.length <= 0.3 ? "male" : undefined;
+      // The clearest faces, from different photos: the biggest, then the most confident.
+      const ranked = [...faces].sort((a, b) => b.face.box[2] * b.face.confidence - a.face.box[2] * a.face.confidence);
+      const picks: typeof faces = [];
+      for (const x of ranked) if (!picks.some((p) => p.photo.id === x.photo.id)) picks.push(x);
+      const chosen = picks.slice(0, 4);
+      if (chosen[0]) await this.deps.pool.crop(thumbFile(job.output, chosen[0].photo.id), person.thumb, chosen[0].face.box).catch(() => undefined);
+      person.samples = [];
+      for (const [k, x] of chosen.entries()) {
+        const file = faceFile(job.output, `${person.id}-s${k + 1}`);
+        await this.deps.pool.crop(thumbFile(job.output, x.photo.id), file, x.face.box).catch(() => undefined);
+        person.samples.push({ file, photoId: x.photo.id, ...(x.face.faceId && { faceId: x.face.faceId }) });
+      }
+    }
+    job.people = job.people.filter((p) => p.count > 0);
+    const roles = suggestRoles(job.eventType, job.people.map((p) => ({ id: p.id, count: p.count, ...(p.age !== undefined && { age: p.age }), ...(p.gender && { gender: p.gender }) })));
+    for (const person of job.people) {
+      const role = roles.get(person.id);
+      if (!role) continue;
+      const untouched = !person.suggestion || person.label === person.suggestion.label || /^Person \d+$/.test(person.label);
+      person.suggestion = role;
+      // Levels follow the suggestion until the photographer sets them; names stay neutral until accepted.
+      if (untouched && !person.fromPhoto) person.level = role.level;
+    }
+    job.people.sort((a, b) => b.count - a.count);
+  }
+
+  /** Two cards are one person: the second's faces move to the first. */
+  async mergePeople(ids: readonly string[]): Promise<void> {
+    const job = this.job;
+    const [target, ...others] = ids.filter((id) => job.people.some((p) => p.id === id));
+    if (!target || others.length === 0) return;
+    for (const photo of job.photos) for (const face of photo.faces ?? []) if (face.personId && others.includes(face.personId)) face.personId = target;
+    job.people = job.people.filter((p) => !others.includes(p.id));
+    await this.describePeople();
+    log(job, `Merged ${others.length + 1} cards into ${job.people.find((p) => p.id === target)?.label ?? target}.`);
+    await this.saver.save();
+  }
+
+  /** That face is not this person: it gets a card of its own. */
+  async splitFace(personId: string, photoId: string, faceId?: string): Promise<void> {
+    const job = this.job;
+    const photo = job.photos.find((p) => p.id === photoId);
+    const face = photo?.faces?.find((f) => f.personId === personId && (!faceId || f.faceId === faceId));
+    if (!photo || !face) return;
+    const id = `person${Math.max(0, ...job.people.map((p) => Number(p.id.replace(/\D/g, "")) || 0)) + 1}`;
+    face.personId = id;
+    job.people.push({ id, label: `Person ${job.people.length + 1}`, level: "guest", count: 1, thumb: faceFile(job.output, id) });
+    await this.describePeople();
+    log(job, `Split one face out of ${job.people.find((p) => p.id === personId)?.label ?? personId} into a new card.`);
+    await this.saver.save();
+  }
+
+  /**
+   * Finds someone in the dump from a photo of them (the client's family list usually comes with pictures): the largest face
+   * in the picture is searched against the job's collection; the cards it matches become one card with the name given.
+   */
+  async findPerson(file: string, label?: string): Promise<{ id: string; count: number }> {
+    const job = this.job;
+    const rekognition = this.deps.services.rekognition;
+    if (!rekognition || !job.faces.collectionId) throw new VivahError("FACES_UNAVAILABLE", "Faces are off (no AWS keys), so nobody can be found from a photo.");
+    const picture = await analyzePhoto({ id: path.basename(file), path: file, kind: "photo" }, { thumbEdge: 1024 });
+    const matches = await rekognition.searchFacesByImage({ collectionId: job.faces.collectionId, bytes: Buffer.from(picture.thumb.dataBase64, "base64") });
+    this.spend();
+    const faceIds = new Set(matches.map((m) => m.faceId));
+    const hits = job.photos.flatMap((p) => (p.faces ?? []).filter((f) => f.faceId && faceIds.has(f.faceId)));
+    if (hits.length === 0) throw new VivahError("ASSET_UNREADABLE", "Nobody in the dump looks like the person in that photo.");
+    const owners = [...new Set(hits.flatMap((f) => (f.personId ? [f.personId] : [])))];
+    let id = owners[0];
+    if (!id) {
+      id = `person${Math.max(0, ...job.people.map((p) => Number(p.id.replace(/\D/g, "")) || 0)) + 1}`;
+      job.people.push({ id, label: label?.trim() || `Person ${job.people.length + 1}`, level: "L2", count: 0, thumb: faceFile(job.output, id), fromPhoto: true });
+    }
+    for (const f of hits) f.personId = id;
+    if (owners.length > 1) {
+      for (const photo of job.photos) for (const face of photo.faces ?? []) if (face.personId && owners.includes(face.personId)) face.personId = id;
+      job.people = job.people.filter((p) => p.id === id || !owners.includes(p.id));
+    }
+    const person = job.people.find((p) => p.id === id)!;
+    if (label?.trim()) person.label = label.trim().slice(0, 60);
+    person.fromPhoto = true;
+    await this.describePeople();
+    log(job, `Found ${person.label} in ${person.count} photo(s) from the picture ${path.basename(file)}.`);
+    await this.saver.save();
+    return { id, count: person.count };
+  }
+
+  /** Reads again the files the scan could not read (a card that was ejected, a service that was down). */
+  async rescanFailed(): Promise<number> {
+    const signal = this.begin();
+    const job = this.job;
+    try {
+      const failed = job.photos.filter((p) => p.state === "failed" && !p.cull);
+      if (failed.length === 0) return 0;
+      log(job, `Reading ${failed.length} file(s) again.`);
+      this.progress("scan", 0, failed.length);
+      let done = 0;
+      let read = 0;
+      await parallel(failed, Math.max(this.deps.pool.size, CLOUD_CONCURRENCY), signal, async (photo) => {
+        try {
+          const faces = await this.analyzeOne(photo);
+          read++;
+          // New faces join the card of their best match; faces nobody matches wait for the photographer.
+          for (const face of faces) {
+            const matches = await this.deps.services.rekognition!.searchFaces({ collectionId: job.faces.collectionId!, faceId: face.faceId }).catch(() => []);
+            const owner = matches.map((m) => job.photos.flatMap((p) => p.faces ?? []).find((f) => f.faceId === m.faceId)?.personId).find(Boolean);
+            const mine = photo.faces?.find((f) => f.faceId === face.faceId);
+            if (owner && mine) mine.personId = owner;
+          }
+        } catch (err) {
+          if (isAbort(err) || fatal(err)) throw err;
+          photo.error = (err as Error).message;
+        }
+        this.progress("scan", ++done, failed.length);
+      });
+      if (read) {
+        await this.describePeople();
+        this.describeCameras();
+      }
+      log(job, `${read} of ${failed.length} file(s) read on the second try.`);
+      return read;
+    } finally {
+      this.spend();
+      this.busy = false;
+      await this.saver.flush();
+    }
+  }
+
+  /** Sets a body's clock offset; the parts of the day follow. */
+  setCameraOffset(key: string, offsetMs: number): void {
+    const camera = this.job.cameras?.find((c) => c.key === key);
+    if (!camera) return;
+    camera.offsetMs = Math.round(offsetMs);
+    if (this.job.phase === "done") this.segment();
+    this.saver.touch();
   }
 
   // ---------- Step 2: who matters ----------
@@ -402,7 +591,7 @@ export class Pipeline {
 
       await this.stage("cull", signal, () => this.cull(signal));
       await this.stage("rank", signal, () => this.rank(signal));
-      const queue = job.photos.filter((p) => p.state === "selected").sort((a, b) => levelOrder(a.level ?? "guest") - levelOrder(b.level ?? "guest") || (a.capturedAt ?? 0) - (b.capturedAt ?? 0));
+      const queue = job.photos.filter((p) => p.state === "selected").sort((a, b) => levelOrder(a.level ?? "guest") - levelOrder(b.level ?? "guest") || timeOf(a, job) - timeOf(b, job));
       job.stages.qc = "running";
       await this.stage("edit", signal, () => this.edit(queue, signal));
       job.stages.qc = "done";
@@ -430,7 +619,7 @@ export class Pipeline {
     this.progress(id, 0, 0);
     await work();
     this.job.stages[id] = "done";
-    await this.saver.flush();
+    await this.saver.save();
   }
 
   /**
@@ -560,47 +749,48 @@ export class Pipeline {
     log(job, `Cull: ${tally.duplicate} burst duplicates, ${tally.quality} unusable, ${tally.eyes} with eyes shut${tally.blurry ? `, ${tally.blurry} very soft` : ""}.`);
   }
 
+  /** How strong a frame is: the model's judgement when it gave one, else measured sharpness. */
+  private static strength(p: Photo): number {
+    return p.judge ? p.judge.sharpSubject * 2 + p.judge.eyesOpen * 2 + p.judge.expression + p.judge.composition * 0.5 : (p.cull?.sharpness ?? 0) / 1000;
+  }
+
+  /**
+   * What a frame is ranked as, and at which level. Someone from a card → people, at the highest level present. Faces but
+   * nobody from a card → strangers (the guest rule). No face at all → details (rings, décor, venue, documents), unless the
+   * model saw people the face service missed.
+   */
+  private classify(p: Photo): { kind: PhotoKind; level: VipLevel } {
+    const job = this.job;
+    const levelOf = new Map(job.people.map((person) => [person.id, person.level]));
+    const faces = p.faces ?? [];
+    const levels = faces.flatMap((f) => (f.personId ? [levelOf.get(f.personId) ?? ("guest" as VipLevel)] : []));
+    const level = job.people.length ? frameLevel(levels) : "L1";
+    if (faces.some((f) => f.personId && levelOf.has(f.personId))) return { kind: "people", level };
+    if (faces.length) return { kind: job.people.length ? "strangers" : "people", level };
+    if (p.judge?.subject === "people") return { kind: job.faces.available && job.people.length ? "strangers" : "people", level };
+    return { kind: "details", level };
+  }
+
   private async rank(signal: AbortSignal): Promise<void> {
     const job = this.job;
-    const levelOf = new Map(job.people.map((p) => [p.id, p.level]));
+    const share = job.keep?.share ?? DEFAULT_KEEP_SHARE;
     const kept = job.photos.filter((p) => p.state === "selected" || p.state === "edited" || p.state === "awaiting-export");
-    // How strong a frame is: the model's judgement when it gave one, else measured sharpness.
-    const strength = (p: Photo): number => (p.judge ? p.judge.sharpSubject * 2 + p.judge.eyesOpen * 2 + p.judge.expression + p.judge.composition * 0.5 : (p.cull?.sharpness ?? 0) / 1000);
-    const sorted = [...kept].sort((a, b) => strength(a) - strength(b));
+    const sorted = [...kept].sort((a, b) => Pipeline.strength(a) - Pipeline.strength(b));
     const rankOf = new Map(sorted.map((p, i) => [p.id, sorted.length > 1 ? i / (sorted.length - 1) : 1]));
-    /**
-     * What a frame is ranked as. Someone from a card → people. Faces but nobody from a card → strangers (the guest rule).
-     * No face at all → details (rings, décor, venue, documents), unless the model saw people the face service missed.
-     */
-    const kindOf = (p: Photo): PhotoKind => {
-      const faces = p.faces ?? [];
-      if (faces.some((f) => f.personId && levelOf.has(f.personId))) return "people";
-      if (faces.length) return job.people.length ? "strangers" : "people";
-      if (p.judge?.subject === "people") return job.faces.available && job.people.length ? "strangers" : "people";
-      return "details";
-    };
     let notSelected = 0;
     for (const p of kept) {
-      const levels = (p.faces ?? []).flatMap((f) => (f.personId ? [levelOf.get(f.personId) ?? "guest"] : []));
-      p.kind = kindOf(p);
-      p.level = job.people.length ? frameLevel(levels) : "L1";
+      const { kind, level } = this.classify(p);
+      p.kind = kind;
+      p.level = level;
       if (p.kind === "details") continue;
-      if (p.state === "selected" && !p.restored && !selectForLevel(p.level, rankOf.get(p.id) ?? 1)) {
+      if (p.state === "selected" && !p.restored && !selectForLevel(p.level, rankOf.get(p.id) ?? 1, share)) {
         p.state = "cut";
         p.cutReason = "not-selected";
         p.cutNote = p.kind === "strangers" ? "Nobody you marked is in this frame; only the strongest such frames are kept" : `${p.level === "guest" ? "Guests" : p.level} keep only their stronger frames`;
         notSelected++;
       }
     }
-    const timeline = job.photos.filter((p) => p.state === "selected" || p.state === "edited" || p.state === "awaiting-export").filter((p) => p.capturedAt).sort((a, b) => a.capturedAt! - b.capturedAt!);
-    job.segments = [];
-    for (const p of timeline) {
-      const last = job.segments.at(-1);
-      if (!last || p.capturedAt! - last.to > SEGMENT_GAP_MS) job.segments.push({ index: job.segments.length, label: "", from: p.capturedAt!, to: p.capturedAt! });
-      else last.to = p.capturedAt!;
-      p.segment = job.segments.length - 1;
-    }
-    for (const s of job.segments) s.label = `Part ${s.index + 1} · ${hhmm(s.from)}–${hhmm(s.to)}`;
+    const timeline = this.segment();
     log(job, `Rank: ${kept.length - notSelected} frames selected by VIP level (${notSelected} set aside, recoverable); ${job.segments.length} part(s) of the day.`);
 
     const llm = this.deps.services.llm;
@@ -626,6 +816,95 @@ export class Pipeline {
         log(job, `Parts of the day not labelled: ${(err as Error).message}`);
       }
     }
+  }
+
+  /** Splits the kept frames into parts of the day by gaps in the (clock-corrected) timeline. Returns the timeline. */
+  private segment(): Photo[] {
+    const job = this.job;
+    const timeline = job.photos.filter((p) => p.state === "selected" || p.state === "edited" || p.state === "awaiting-export").filter((p) => p.capturedAt).sort((a, b) => timeOf(a, job) - timeOf(b, job));
+    const labels = new Map(job.segments.map((s) => [s.index, s.label]));
+    job.segments = [];
+    for (const p of timeline) {
+      const t = timeOf(p, job);
+      const last = job.segments.at(-1);
+      if (!last || t - last.to > SEGMENT_GAP_MS) job.segments.push({ index: job.segments.length, label: "", from: t, to: t });
+      else last.to = t;
+      p.segment = job.segments.length - 1;
+    }
+    // A part keeps its name when the parts are the same as before (an offset changed nothing); otherwise it waits for the next run.
+    for (const s of job.segments) {
+      const previous = labels.get(s.index);
+      s.label = labels.size === job.segments.length && previous && !previous.startsWith("Part ") ? previous.replace(/ · .*$/, ` · ${hhmm(s.from)}–${hhmm(s.to)}`) : `Part ${s.index + 1} · ${hhmm(s.from)}–${hhmm(s.to)}`;
+    }
+    return timeline;
+  }
+
+  /**
+   * What the keep rules would leave before a run: frames by level and kind, bursts counted once, the unusable left out.
+   * The strength rank uses the model's judgement where there is one and sharpness elsewhere, as the rank stage does.
+   */
+  keepPreview(share: KeepShare = this.job.keep?.share ?? DEFAULT_KEEP_SHARE): KeepPreview {
+    const job = this.job;
+    // Grouping bursts is quadratic in the dump; the page asks often, so the answer is kept until something it depends on changes.
+    const key = [job.photos.length, job.photos.filter((p) => p.judge).length, job.photos.filter((p) => p.state === "failed").length, job.people.map((p) => `${p.id}:${p.level}`).join(","), JSON.stringify(share)].join("|");
+    if (this.keepCache?.key === key) return this.keepCache.value;
+    const candidates = job.photos.filter((p) => p.cull && p.state !== "failed" && !p.judge?.unusable);
+    const keepers = new Set(groupBursts(candidates.map((p) => p.cull!)).map((g) => g.map((m) => job.photos.find((p) => p.id === m.id)!).sort((a, b) => Pipeline.strength(b) - Pipeline.strength(a))[0]!.id));
+    const frames = candidates.filter((p) => keepers.has(p.id));
+    const sorted = [...frames].sort((a, b) => Pipeline.strength(a) - Pipeline.strength(b));
+    const rankOf = new Map(sorted.map((p, i) => [p.id, sorted.length > 1 ? i / (sorted.length - 1) : 1]));
+    const total: KeepPreview["total"] = { L1: 0, L2: 0, L3: 0, guest: 0, details: 0 };
+    const kept: KeepPreview["kept"] = { L1: 0, L2: 0, L3: 0, guest: 0, details: 0 };
+    for (const p of frames) {
+      const { kind, level } = this.classify(p);
+      const bucket = kind === "details" ? "details" : level;
+      total[bucket]++;
+      if (kind === "details" || selectForLevel(level, rankOf.get(p.id) ?? 1, share)) kept[bucket]++;
+    }
+    return this.remember(key, { frames: frames.length, duplicates: candidates.length - frames.length, unusable: job.photos.filter((p) => p.judge?.unusable).length, total, kept, keep: Object.values(kept).reduce((s, n) => s + n, 0), share });
+  }
+
+  private keepCache: { key: string; value: KeepPreview } | undefined;
+  private remember(key: string, value: KeepPreview): KeepPreview {
+    this.keepCache = { key, value };
+    return value;
+  }
+
+  /**
+   * Sets the keep rules. With a target, the shares of L2, L3 and guests are scaled together until the preview meets it;
+   * L1 and details are never cut by ratio, so a target below their count cannot be met and says so.
+   */
+  setKeep(rules: { share?: Partial<KeepShare>; target?: number }): KeepPreview & { unmet?: string } {
+    const job = this.job;
+    let share: KeepShare = { ...DEFAULT_KEEP_SHARE, ...job.keep?.share, ...rules.share };
+    let unmet: string | undefined;
+    if (rules.target !== undefined) {
+      const fixed = this.keepPreview({ L2: 0, L3: 0, guest: 0 }).keep;
+      const all = this.keepPreview({ L2: 1, L3: 1, guest: 1 }).keep;
+      if (rules.target <= fixed) {
+        share = { L2: 0, L3: 0, guest: 0 };
+        unmet = `L1 and details alone are ${fixed} frames; a target of ${rules.target} cannot be met without cutting them.`;
+      } else if (rules.target >= all) {
+        share = { L2: 1, L3: 1, guest: 1 };
+        if (rules.target > all) unmet = `Only ${all} usable, non-duplicate frames exist; everything is kept.`;
+      } else {
+        // Scale the three shares together (keeping their proportions) until the preview lands on the target.
+        const base: KeepShare = { ...DEFAULT_KEEP_SHARE, ...job.keep?.share, ...rules.share };
+        let lo = 0;
+        let hi = 4;
+        for (let i = 0; i < 30; i++) {
+          const mid = (lo + hi) / 2;
+          const trial: KeepShare = { L2: Math.min(1, base.L2 * mid), L3: Math.min(1, base.L3 * mid), guest: Math.min(1, base.guest * mid) };
+          if (this.keepPreview(trial).keep < rules.target) lo = mid;
+          else hi = mid;
+        }
+        share = { L2: Math.min(1, base.L2 * hi), L3: Math.min(1, base.L3 * hi), guest: Math.min(1, base.guest * hi) };
+      }
+    }
+    const round = (v: number) => Math.round(v * 100) / 100;
+    job.keep = { ...(rules.target !== undefined && { target: rules.target }), share: { L2: round(share.L2), L3: round(share.L3), guest: round(share.guest) } };
+    this.saver.touch();
+    return { ...this.keepPreview(job.keep.share), ...(unmet && { unmet }) };
   }
 
   private async edit(queue: Photo[], signal: AbortSignal): Promise<void> {
@@ -947,7 +1226,7 @@ export class Pipeline {
       if (ids === "all" || (ids === "unflagged" && !p.retouch) || (ids !== "unflagged" && ids.includes(p.id))) p.approved = on;
     }
     if (this.job.phase === "done") await this.refreshGallery();
-    await this.saver.flush();
+    await this.saver.save();
   }
 
   /** Sets frames aside in review. Recoverable like any cut; their Lightroom hand-off files go. */
@@ -965,7 +1244,7 @@ export class Pipeline {
       p.sidecar = undefined;
     }
     if (this.job.phase === "done") await this.refreshGallery();
-    await this.saver.flush();
+    await this.saver.save();
   }
 
   async flag(ids: readonly string[], on: boolean, note?: string): Promise<void> {
@@ -976,7 +1255,7 @@ export class Pipeline {
       if (!on) p.retouchNote = undefined;
     }
     if (this.job.phase === "done") await this.refreshGallery();
-    await this.saver.flush();
+    await this.saver.save();
   }
 
   /** Frees what the job holds elsewhere: its face collection. */

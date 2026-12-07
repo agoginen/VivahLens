@@ -33,6 +33,8 @@ export interface FaceDetail {
   Pose?: { Roll?: number; Yaw?: number; Pitch?: number };
   Quality?: { Brightness?: number; Sharpness?: number };
   Emotions?: { Type: string; Confidence: number }[];
+  AgeRange?: { Low: number; High: number };
+  Gender?: { Value: "Male" | "Female"; Confidence: number };
 }
 
 export interface IndexedFace {
@@ -142,6 +144,18 @@ export class RekognitionClient {
       FaceId: args.faceId,
       FaceMatchThreshold: args.threshold ?? 85,
       MaxFaces: args.maxFaces ?? 200,
+    })) as { FaceMatches?: { Similarity?: number; Face?: { FaceId?: string; ExternalImageId?: string } }[] };
+    return (reply.FaceMatches ?? []).flatMap((m) => (m.Face?.FaceId ? [{ faceId: m.Face.FaceId, similarity: m.Similarity ?? 0, ...(m.Face.ExternalImageId && { externalImageId: m.Face.ExternalImageId }) }] : []));
+  }
+
+  /** Faces in the collection that look like the largest face in a picture (a photo the client sent of someone who matters). One billable call. */
+  async searchFacesByImage(args: { collectionId: string; bytes: Uint8Array; threshold?: number; maxFaces?: number }): Promise<FaceMatch[]> {
+    const reply = (await this.call("SearchFacesByImage", {
+      CollectionId: args.collectionId,
+      Image: { Bytes: Buffer.from(args.bytes).toString("base64") },
+      FaceMatchThreshold: args.threshold ?? 85,
+      MaxFaces: args.maxFaces ?? 200,
+      QualityFilter: "AUTO",
     })) as { FaceMatches?: { Similarity?: number; Face?: { FaceId?: string; ExternalImageId?: string } }[] };
     return (reply.FaceMatches ?? []).flatMap((m) => (m.Face?.FaceId ? [{ faceId: m.Face.FaceId, similarity: m.Similarity ?? 0, ...(m.Face.ExternalImageId && { externalImageId: m.Face.ExternalImageId }) }] : []));
   }

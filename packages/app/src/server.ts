@@ -38,7 +38,12 @@ const FolderPath = z.string().min(1).max(4096);
 const Ids = z.array(z.string().min(1).max(40)).max(10_000);
 const NewJob = z.object({ eventType: z.enum(["wedding", "birthday"]), input: FolderPath, output: FolderPath.optional() }).strict();
 const OpenJob = z.object({ output: FolderPath }).strict();
-const People = z.object({ people: z.array(z.object({ id: z.string(), label: z.string().max(60), level: z.enum(VIP_LEVELS as [string, ...string[]]) })).max(50) }).strict();
+const People = z.object({ people: z.array(z.object({ id: z.string(), label: z.string().max(60), level: z.enum(VIP_LEVELS as [string, ...string[]]) })).max(100) }).strict();
+const MergePeople = z.object({ ids: z.array(z.string().min(1).max(40)).min(2).max(20) }).strict();
+const SplitFace = z.object({ personId: z.string().min(1).max(40), photoId: z.string().min(1).max(40), faceId: z.string().max(80).optional() }).strict();
+const FindPerson = z.object({ file: z.string().min(1).max(4096), label: z.string().max(60).optional() }).strict();
+const CameraOffset = z.object({ key: z.string().min(1).max(200), offsetMs: z.number().int().min(-86_400_000 * 2).max(86_400_000 * 2) }).strict();
+const Keep = z.object({ share: z.object({ L2: z.number().min(0).max(1), L3: z.number().min(0).max(1), guest: z.number().min(0).max(1) }).partial().optional(), target: z.number().int().min(1).max(100_000).optional() }).strict();
 const Style = z.discriminatedUnion("mode", [
   z.object({ mode: z.literal("folder"), folder: FolderPath, name: z.string().min(1).max(60), save: z.boolean().optional() }),
   z.object({ mode: z.literal("sample") }),
@@ -190,11 +195,15 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
   const state = async () => {
     const job = pipeline?.job;
     const c = job ? counts(job) : undefined;
+    // What the keep rules would leave: cheap once the scan is in, and what the estimate and step 4 are based on.
+    const keepPreview = pipeline && job && job.stages.ingest === "done" && !pipeline.running ? pipeline.keepPreview() : undefined;
+    const selected = c ? (c.selected || keepPreview?.keep || Math.round(c.raw * 0.4)) : 0;
     return {
       job: job ? jobView(job) : null,
       busy: pipeline?.running ?? false,
       services: await monitor.snapshot(),
-      estimate: job && c ? estimateRun({ raw: c.raw, selected: job.phase === "done" || c.selected ? c.selected || Math.round(c.raw * 0.4) : Math.round(c.raw * 0.4), engine: job.engine, services, scanned: job.stages.ingest === "done" }) : undefined,
+      estimate: job && c ? estimateRun({ raw: c.raw, selected, engine: job.engine, services, scanned: job.stages.ingest === "done" }) : undefined,
+      keepPreview,
       styles: await studio.styles(),
       settings: await studio.settings(),
       sampleStyle: true,
@@ -302,7 +311,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
         await fs.mkdir(output, { recursive: true });
         await pipeline?.dispose();
         pipeline = new Pipeline(newJob({ eventType: b.eventType, input, output, engine: "sidecar" }), deps());
-        await studio.remember({ lastInput: input, lastOutput: output });
+        await studio.rememberJob({ input, output, eventType: b.eventType });
         void pipeline.scan();
         return send(res, 202, await state());
       }
@@ -312,12 +321,42 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
         const job = await loadJob(b.output);
         if (!job) return send(res, 404, { error: "No VivahLens job was found in that folder." });
         pipeline = new Pipeline(job, deps());
+        await studio.rememberJob({ input: job.input, output: job.output, eventType: job.eventType });
         return send(res, 200, await state());
+      }
+      case "/api/rescan-failed": {
+        const read = await idle().rescanFailed();
+        return send(res, 200, { read, state: await state() });
       }
       case "/api/people": {
         const b = parse(People, body);
         idle().setPeople(b.people as { id: string; label: string; level: "L1" | "L2" | "L3" | "guest" }[]);
         return send(res, 200, await state());
+      }
+      case "/api/people/merge": {
+        const b = parse(MergePeople, body);
+        await idle().mergePeople(b.ids);
+        return send(res, 200, await state());
+      }
+      case "/api/people/split": {
+        const b = parse(SplitFace, body);
+        await idle().splitFace(b.personId, b.photoId, b.faceId);
+        return send(res, 200, await state());
+      }
+      case "/api/people/find": {
+        const b = parse(FindPerson, body);
+        const found = await idle().findPerson(path.resolve(b.file), b.label);
+        return send(res, 200, { ...found, state: await state() });
+      }
+      case "/api/cameras": {
+        const b = parse(CameraOffset, body);
+        idle().setCameraOffset(b.key, b.offsetMs);
+        return send(res, 200, await state());
+      }
+      case "/api/keep": {
+        const b = parse(Keep, body);
+        const preview = idle().setKeep(b);
+        return send(res, 200, { preview, state: await state() });
       }
       case "/api/style": {
         const b = parse(Style, body);

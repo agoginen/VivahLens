@@ -211,7 +211,7 @@ function drawFoot() {
 }
 
 async function startOver() {
-  if (!confirm("Close this job and start a new one? Nothing on disk is deleted.")) return;
+  if (!confirm("Close this job and start a new one?\n\nEverything on disk stays (the job can be reopened from Recent jobs); only the job's face collection at Amazon is deleted, so reopening it later and reading the dump again would index the faces afresh.")) return;
   stepChosen = false;
   await call("/api/reset");
   step = 1;
@@ -257,13 +257,15 @@ function drawStep1() {
     job && job.phase !== "scanning" && job.phase !== "failed" ? h("p", { class: "notice ok" }, `Open job: ${job.counts.raw} files from ${job.input}. Reading a new folder replaces it on this page (its files stay on disk).`) : null,
     job?.failure ? h("p", { class: "notice bad" }, job.failure) : null,
     scanning ? progressBlock(job) : null,
+    job && job.phase !== "scanning" && job.counts.failed ? h("p", { class: "notice warn" }, `${job.counts.failed} file(s) could not be read. `, h("button", { type: "button", class: "small", disabled: state.busy, onclick: rescanFailed }, "Read them again")) : null,
+    job && job.phase !== "scanning" && job.cameras?.length ? camerasTable(job) : null,
     h(
       "div",
       { class: "row mt16" },
       h("button", { type: "button", class: "primary", id: "read-dump", disabled: !form.input || scanning || state.busy, onclick: readDump }, scanning ? "Reading…" : "Read the dump →"),
       scanning ? h("button", { type: "button", onclick: () => call("/api/cancel") }, "Stop") : null,
-      !job && state.settings.lastOutput ? h("button", { type: "button", onclick: () => call("/api/job/open", [{ output: state.settings.lastOutput }]) }, "Resume last job") : null,
     ),
+    !job && state.settings.recentJobs?.length ? recentJobs(state.settings.recentJobs) : null,
   );
 
   const aside = h(
@@ -302,6 +304,91 @@ async function readDump() {
   await call("/api/job", [{ eventType: form.eventType, input: form.input, ...(form.output && { output: form.output }) }]);
 }
 
+async function rescanFailed() {
+  status("Reading the failed files again…");
+  const res = await call("/api/rescan-failed");
+  if (res) status(`${res.read} file(s) read on the second try.`);
+}
+
+/** Jobs opened lately, newest first: one click brings one back. */
+function recentJobs(/** @type {{ output: string, input: string, eventType: string, openedAt: number }[]} */ jobs) {
+  return h(
+    "div",
+    { class: "mt16" },
+    h("h3", {}, "Recent jobs"),
+    h(
+      "div",
+      { class: "saved" },
+      jobs.map((j) =>
+        h(
+          "div",
+          { class: "saved-item" },
+          h("div", { class: "grow" }, h("div", { class: "name" }, j.output.split(/[\\/]/).pop() ?? j.output), h("div", { class: "sum" }, `${j.eventType} · ${j.input} · ${new Date(j.openedAt).toLocaleDateString()}`)),
+          h("button", { type: "button", class: "small", disabled: state.busy, onclick: () => call("/api/job/open", [{ output: j.output }]) }, "Open"),
+        ),
+      ),
+    ),
+  );
+}
+
+const hhmm = (/** @type {number} */ ms) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const signedOffset = (/** @type {number} */ ms) => {
+  const sign = ms < 0 ? "-" : "+";
+  const s = Math.round(Math.abs(ms) / 1000);
+  return `${sign}${String(Math.floor(s / 3600)).padStart(2, "0")}:${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+};
+const parseOffset = (/** @type {string} */ text) => {
+  const m = /^\s*([+-]?)\s*(?:(\d+):)?(\d{1,2}):(\d{2})\s*$/.exec(text) ?? /^\s*([+-]?)\s*(\d+)\s*(?:m|min)?\s*$/.exec(text);
+  if (!m) return undefined;
+  const sign = m[1] === "-" ? -1 : 1;
+  const [h3, m3, s3] = m.length === 5 ? [Number(m[2] ?? 0), Number(m[3]), Number(m[4])] : [0, Number(m[2]), 0];
+  return sign * ((h3 * 3600 + m3 * 60 + s3) * 1000);
+};
+
+/** The bodies that shot the dump, with their clocks: an offset per body, suggested from the same people appearing on both. */
+function camerasTable(/** @type {any} */ job) {
+  const cams = job.cameras;
+  const main = cams[0];
+  return h(
+    "div",
+    { class: "notice mt12" },
+    h("strong", {}, `${cams.length} camera${cams.length === 1 ? "" : "s"} in this dump.`),
+    cams.length > 1 ? h("p", { class: "hint m0" }, `Clocks rarely agree between bodies. ${main.name} is the main body; the offset you give another body is added to its times so the parts of the day and the gallery order line up.`) : null,
+    h(
+      "table",
+      { class: "cameras" },
+      h("thead", {}, h("tr", {}, h("th", {}, "Camera"), h("th", {}, "Frames"), h("th", {}, "Shot between"), cams.length > 1 ? h("th", {}, "Clock offset") : null)),
+      h(
+        "tbody",
+        {},
+        cams.map((/** @type {any} */ cam, /** @type {number} */ i) =>
+          h(
+            "tr",
+            {},
+            h("td", {}, cam.name),
+            h("td", {}, String(cam.frames)),
+            h("td", {}, cam.from && cam.to ? `${hhmm(cam.from)}–${hhmm(cam.to)}` : "—"),
+            cams.length > 1
+              ? h(
+                  "td",
+                  {},
+                  i === 0
+                    ? h("span", { class: "hint" }, "main body")
+                    : h(
+                        "div",
+                        { class: "row" },
+                        h("input", { type: "text", class: "offset", value: signedOffset(cam.offsetMs), "aria-label": `Clock offset for ${cam.name}`, title: "±hh:mm:ss, added to this body's times", onchange: (/** @type {Event} */ e) => { const ms = parseOffset(/** @type {HTMLInputElement} */ (e.target).value); if (ms === undefined) { status("Offsets look like +00:58:00 or -45:00.", true); return; } call("/api/cameras", [{ key: cam.key, offsetMs: ms }]); } }),
+                        cam.suggestion ? h("button", { type: "button", class: "small", title: `${cam.suggestion.persons} shared people, ${Math.round(cam.suggestion.agreement * 100)}% agree`, disabled: cam.offsetMs === cam.suggestion.offsetMs || state.busy, onclick: () => call("/api/cameras", [{ key: cam.key, offsetMs: cam.suggestion.offsetMs }]) }, `Use ${signedOffset(cam.suggestion.offsetMs)}`) : h("span", { class: "hint" }, "no suggestion yet"),
+                      ),
+                )
+              : null,
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
 function progressBlock(/** @type {any} */ job) {
   const p = job.progress;
   const finished = job.phase === "done" || job.phase === "scanned";
@@ -321,36 +408,106 @@ function progressBlock(/** @type {any} */ job) {
 
 // ---------- Step 2: VIP levels ----------
 
+const peopleView = { showAll: false, merging: false, /** @type {Set<string>} */ picked: new Set(), findFile: "", findName: "" };
+
 function drawStep2() {
   const job = state.job;
   const people = job.people;
-  const cards = people.map((/** @type {any} */ person) =>
-    h(
+  const shown = peopleView.showAll ? people : people.slice(0, 16);
+  const cards = shown.map((/** @type {any} */ person) => {
+    const facts = [person.age !== undefined ? `about ${person.age}` : "", person.gender === "female" ? "female" : person.gender === "male" ? "male" : ""].filter(Boolean).join(", ");
+    const suggestion = person.suggestion && person.suggestion.label !== person.label ? person.suggestion : null;
+    return h(
       "div",
-      { class: "person" },
-      h("img", { class: "face", src: withToken(`/api/face/${person.id}`), alt: "" }),
+      { class: peopleView.picked.has(person.id) ? "person picked" : "person" },
+      h("img", { class: "face", src: withToken(`/api/face/${person.id}`), alt: "", onclick: () => { if (peopleView.merging) { togglePick(person.id); } } }),
+      (person.samples ?? []).length > 1
+        ? h(
+            "div",
+            { class: "samples" },
+            person.samples.slice(1).map((/** @type {any} */ s, /** @type {number} */ k) =>
+              h(
+                "span",
+                { class: "sample" },
+                h("img", { src: withToken(`/api/face/${person.id}-s${k + 2}`), alt: "", title: `Also seen in ${s.photoId}` }),
+                h("button", { type: "button", class: "split", title: "Not the same person: give this face its own card", disabled: state.busy, onclick: () => call("/api/people/split", [{ personId: person.id, photoId: s.photoId, ...(s.faceId && { faceId: s.faceId }) }]) }, "×"),
+              ),
+            ),
+          )
+        : null,
       h("input", { type: "text", value: person.label, "aria-label": "Name", maxlength: 60, oninput: (/** @type {Event} */ e) => { person.label = /** @type {HTMLInputElement} */ (e.target).value; savePeople(); } }),
-      h("div", { class: "count" }, `${person.count} photo${person.count === 1 ? "" : "s"}`),
+      suggestion ? h("div", { class: "suggest" }, h("span", { class: "hint" }, `Looks like: ${suggestion.label}`), h("button", { type: "button", class: "small", onclick: () => { person.label = suggestion.label; person.level = suggestion.level; savePeople(true); draw(); } }, "Use")) : null,
+      h("div", { class: "count" }, `${person.count} photo${person.count === 1 ? "" : "s"}${facts ? ` · ${facts}` : ""}`),
       h("div", { class: "levels" }, LEVELS.map(([id, label]) => h("button", { type: "button", "aria-pressed": String(person.level === id), onclick: () => { person.level = id; savePeople(true); draw(); } }, label))),
-    ),
-  );
+      peopleView.merging ? h("label", { class: "pick-row" }, h("input", { type: "checkbox", checked: peopleView.picked.has(person.id), onchange: () => togglePick(person.id) }), " same person") : null,
+    );
+  });
   const main = h(
     "section",
     { class: "card" },
     h("h2", {}, "Set VIP levels"),
-    h("p", { class: "lead" }, "Faces grouped from the dump. Names are guessed from how often each person appears — rename anyone, and set how much coverage they get."),
+    h("p", { class: "lead" }, "Faces grouped from the dump, most photographed first. Each card says what the faces suggest — age, gender, a likely role — and you decide: name anyone, set how much coverage they get. Two cards of one person? Merge them. A stranger's face on a card? Give it its own."),
     !job.faces.available ? h("p", { class: "notice warn" }, job.faces.reason ?? "Face grouping is off.", " Every frame will be treated as L1 (keep every good frame).") : null,
     job.faces.available && people.length === 0 ? h("p", { class: "notice" }, `${job.faces.detected} face(s) were found, but nobody appeared clearly in two or more photos, so there are no cards. Every frame is treated as L1.`) : null,
+    people.length > 1
+      ? h(
+          "div",
+          { class: "toolbar" },
+          h("button", { type: "button", "aria-pressed": String(peopleView.merging), onclick: () => { peopleView.merging = !peopleView.merging; peopleView.picked.clear(); draw(); } }, peopleView.merging ? "Cancel merge" : "Merge cards…"),
+          peopleView.merging ? h("button", { type: "button", class: "primary small", disabled: peopleView.picked.size < 2 || state.busy, onclick: mergePicked }, `Merge ${peopleView.picked.size} into one`) : null,
+          h("span", { class: "spacer" }),
+          people.length > 16 ? h("button", { type: "button", class: "small", onclick: () => { peopleView.showAll = !peopleView.showAll; draw(); } }, peopleView.showAll ? "Show fewer" : `Show all ${people.length}`) : null,
+        )
+      : null,
     h("div", { class: "people" }, cards),
+    job.faces.available ? findPersonBox() : null,
   );
   const aside = h(
     "aside",
     { class: "card aside" },
     h("h3", {}, "What the levels mean"),
     h("div", { class: "legend" }, LEVELS.map(([id, label, text]) => h("div", {}, h("span", { class: "lv" }, label), text))),
-    h("p", { class: "mt12" }, `Pre-filled for a ${job.eventType}. Eyes shut on L1 and L2 people is a reason to cut a frame; cut frames stay recoverable later.`),
+    h("p", { class: "mt12" }, `Suggestions are pre-filled for a ${job.eventType} from how often each person appears and what the faces say about age and gender; nobody under 18 is called a parent. Eyes shut on L1 and L2 people is a reason to cut a frame; cut frames stay recoverable later.`),
+    h("p", { class: "hint" }, "Frames with nobody in them — rings, décor, the venue, invitations — are kept as Details whatever the levels say."),
   );
   return h("div", { class: "layout" }, main, aside);
+}
+
+function togglePick(/** @type {string} */ id) {
+  if (peopleView.picked.has(id)) peopleView.picked.delete(id);
+  else peopleView.picked.add(id);
+  draw();
+}
+
+async function mergePicked() {
+  const ids = [...peopleView.picked];
+  peopleView.merging = false;
+  peopleView.picked.clear();
+  await call("/api/people/merge", [{ ids }]);
+}
+
+/** The client's family list comes with pictures: find someone in the dump from one. */
+function findPersonBox() {
+  return h(
+    "div",
+    { class: "notice mt16" },
+    h("strong", {}, "Find someone from a photo"),
+    h("p", { class: "hint m0" }, "Point at a picture of a person who matters (from the client, or any photo). Their face is matched against every face in the dump; the cards it matches become one card with the name you give."),
+    h("div", { class: "row wrap" },
+      h("input", { type: "text", class: "grow", placeholder: "C:\\Clients\\Sharma\\bride-mother.jpg", value: peopleView.findFile, spellcheck: "false", "aria-label": "Photo of the person", oninput: (/** @type {Event} */ e) => { peopleView.findFile = /** @type {HTMLInputElement} */ (e.target).value; } }),
+      h("input", { type: "text", placeholder: "Name (optional)", value: peopleView.findName, maxlength: 60, "aria-label": "Name", oninput: (/** @type {Event} */ e) => { peopleView.findName = /** @type {HTMLInputElement} */ (e.target).value; } }),
+      h("button", { type: "button", class: "primary", disabled: state.busy || !peopleView.findFile.trim(), onclick: findPerson }, "Find"),
+    ),
+  );
+}
+
+async function findPerson() {
+  status("Searching the dump for this person…");
+  const res = await call("/api/people/find", [{ file: peopleView.findFile.trim(), ...(peopleView.findName.trim() && { label: peopleView.findName.trim() }) }]);
+  if (res) {
+    status(`Found in ${res.count} photo(s).`);
+    peopleView.findName = "";
+  }
 }
 
 let peopleSaveTimer = 0;
@@ -487,6 +644,7 @@ function drawStep4() {
       h("p", { class: "hint" }, ENGINE_TEXT[/** @type {keyof ENGINE_TEXT} */ (job.engine)]),
     ),
     estimate ? h("p", { class: "hint" }, `Estimated cost of this run: ${money(estimate.usd)}${estimate.lines.length ? ` (${estimate.lines.map((l) => l.what).join("; ")})` : ""}.`) : null,
+    state.keepPreview && !running ? keepBox(job, state.keepPreview) : null,
     h(
       "div",
       { class: "row" },
@@ -523,6 +681,35 @@ function drawStep4() {
     job.costs && (job.costs.rekognitionCalls || job.costs.llmCalls) ? h("p", { class: "hint mt12" }, `Spent so far: ${job.costs.rekognitionCalls} Rekognition calls, ${job.costs.llmCalls} Gemini calls (${Math.round(job.costs.llmInputTokens / 1000)}k tokens in).`) : null,
   );
   return h("div", { class: "layout" }, main, aside);
+}
+
+const keepForm = { target: "" };
+
+/** How much to keep: a target count, or the share of each level that survives. L1 and details are always kept. */
+function keepBox(/** @type {any} */ job, /** @type {any} */ kp) {
+  const share = kp.share;
+  const pct = (/** @type {number} */ v) => Math.round(v * 100);
+  const sendShare = (/** @type {string} */ level, /** @type {string} */ value) => {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return;
+    call("/api/keep", [{ share: { [level]: Math.min(1, Math.max(0, n / 100)) } }]);
+  };
+  const levelRow = (/** @type {string} */ level, /** @type {string} */ label) =>
+    h("div", { class: "keep-row" }, h("span", { class: "lv" }, label), h("span", { class: "grow" }, `${kp.kept[level]} of ${kp.total[level]}`), level === "L1" || level === "details" ? h("span", { class: "hint" }, "always kept") : h("label", {}, h("input", { type: "number", min: 0, max: 100, step: 5, value: pct(share[level]), "aria-label": `Share of ${label} kept`, onchange: (/** @type {Event} */ e) => sendShare(level, /** @type {HTMLInputElement} */ (e.target).value) }), " %"));
+  return h(
+    "div",
+    { class: "notice" },
+    h("div", { class: "row" }, h("strong", { class: "grow" }, `Will keep about ${kp.keep} of ${kp.frames} usable frames`), h("span", { class: "hint" }, `${kp.duplicates} burst duplicates and ${kp.unusable} unusable frames are already out`)),
+    h("div", { class: "keep" }, levelRow("L1", "L1"), levelRow("L2", "L2"), levelRow("L3", "L3"), levelRow("guest", "Guests"), levelRow("details", "Details")),
+    h(
+      "div",
+      { class: "row wrap" },
+      h("label", { class: "row" }, "Or deliver about ", h("input", { type: "number", class: "target", min: 1, step: 10, value: keepForm.target || (job.keep?.target ?? ""), placeholder: String(kp.keep), "aria-label": "Target number of photos", oninput: (/** @type {Event} */ e) => { keepForm.target = /** @type {HTMLInputElement} */ (e.target).value; } }), " photos"),
+      h("button", { type: "button", class: "small", disabled: !keepForm.target || state.busy, onclick: async () => { const res = await call("/api/keep", [{ target: Number(keepForm.target) }]); if (res?.preview?.unmet) status(res.preview.unmet, true); } }, "Set"),
+      h("button", { type: "button", class: "small", disabled: state.busy, onclick: () => { keepForm.target = ""; call("/api/keep", [{ share: { L2: 0.75, L3: 0.5, guest: 0.25 } }]); } }, "Defaults"),
+      h("span", { class: "hint" }, "Changing the shares scales L2, L3 and guests together; the model's judgement decides which frames of each are the strong ones."),
+    ),
+  );
 }
 
 /** The hand-off to Lightroom Classic when the sidecar engine is in use. */
