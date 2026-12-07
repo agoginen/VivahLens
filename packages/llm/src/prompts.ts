@@ -208,14 +208,18 @@ const FRAME_KEYS = ["exposure", "contrast", "highlights", "shadows", "whites", "
  * The settings for one frame: starting from the style's base, the exposure and tone values that make this particular
  * frame match the references, and how far to move the white balance from the camera's own (a shift, because the camera's
  * balance in Kelvin is known only to Lightroom; photographers mostly leave it). Everything else in the base stays.
+ * With `crop`, the model may also propose a crop in the photographer's usual ratio; the caller fits it to faces and ratio.
  */
-export async function proposeFrameSettings(llm: GeminiClient, args: { frame: ImagePart; references: ImagePart[]; base: RecipeAdjustments; description: string }): Promise<RecipeAdjustments> {
+export async function proposeFrameSettings(
+  llm: GeminiClient,
+  args: { frame: ImagePart; references: ImagePart[]; base: RecipeAdjustments; description: string; crop?: { name: string } },
+): Promise<RecipeAdjustments & { cropWanted?: { x: number; y: number; width: number; height: number } }> {
   const parts: (string | ImagePart)[] = [
     `You are finishing one photo in a photographer's style. The style: ${args.description}\nBase develop settings already applied to every photo: ${JSON.stringify(args.base)}\nReference photos in the finished style:`,
     ...args.references,
     "Photo to finish (as shot, unedited, shown with the camera's own white balance):",
     args.frame,
-    "Give the FINAL values of exposure (stops), highlights, shadows, whites, blacks and contrast for this photo so that, with the base settings, it matches the references' brightness and tonal feel; correct this photo's own exposure. For colour, say how far the white balance should move from the camera's own to match the references' warmth: most frames need no move at all. Do not restate the base's other settings.",
+    `Give the FINAL values of exposure (stops), highlights, shadows, whites, blacks and contrast for this photo so that, with the base settings, it matches the references' brightness and tonal feel; correct this photo's own exposure. For colour, say how far the white balance should move from the camera's own to match the references' warmth: most frames need no move at all. Do not restate the base's other settings.${args.crop ? ` This photographer usually crops to ${args.crop.name}: if a tighter crop in that ratio improves the composition without cutting anyone, give it as fractions of the frame (left, top, width, height between 0 and 1); otherwise set crop to null.` : ""}`,
   ];
   const schema: JsonSchema = {
     type: "OBJECT",
@@ -231,11 +235,12 @@ export async function proposeFrameSettings(llm: GeminiClient, args: { frame: Ima
       whites: int(),
       blacks: int(),
       contrast: int(),
+      ...(args.crop && { crop: { type: "OBJECT", nullable: true, properties: { left: num("0 to 1"), top: num("0 to 1"), width: num("0 to 1"), height: num("0 to 1") }, required: ["left", "top", "width", "height"] } as JsonSchema }),
       notes: str("one short line"),
     },
-    required: ["exposure", "whiteBalanceShift"],
+    required: ["exposure", "whiteBalanceShift", ...(args.crop ? ["crop"] : [])],
     // Numbers first, prose last: a runaway tail can only eat the notes.
-    propertyOrdering: ["exposure", "whiteBalanceShift", "highlights", "shadows", "whites", "blacks", "contrast", "notes"],
+    propertyOrdering: ["exposure", "whiteBalanceShift", "highlights", "shadows", "whites", "blacks", "contrast", ...(args.crop ? ["crop"] : []), "notes"],
   };
   const reply = await llm.json({ parts, schema, validate: (v) => (v && typeof v === "object" ? (v as Record<string, unknown>) : {}), maxOutputTokens: 1024 });
   const shift = (reply.whiteBalanceShift ?? {}) as Record<string, unknown>;
@@ -244,7 +249,10 @@ export async function proposeFrameSettings(llm: GeminiClient, args: { frame: Ima
     whiteBalance: { shiftK: shift.kelvin, shiftTint: shift.tint },
   });
   const whiteBalance = { ...args.base.whiteBalance, ...picked.whiteBalance };
-  return RecipeAdjustmentsSchema.parse({ ...args.base, ...picked, ...(Object.keys(whiteBalance).length && { whiteBalance }) });
+  const adjustments = RecipeAdjustmentsSchema.parse({ ...args.base, ...picked, ...(Object.keys(whiteBalance).length && { whiteBalance }) });
+  const c = reply.crop as Record<string, unknown> | null | undefined;
+  const cropWanted = c && typeof c === "object" && [c.left, c.top, c.width, c.height].every(isNum) && (c.width as number) > 0.1 && (c.height as number) > 0.1 ? { x: clamp(c.left as number, 0, 1), y: clamp(c.top as number, 0, 1), width: clamp(c.width as number, 0, 1), height: clamp(c.height as number, 0, 1) } : undefined;
+  return { ...adjustments, ...(cropWanted && { cropWanted }) };
 }
 
 // ---------- Quality check ----------

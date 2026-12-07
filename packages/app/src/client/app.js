@@ -645,6 +645,7 @@ function drawStep4() {
     ),
     estimate ? h("p", { class: "hint" }, `Estimated cost of this run: ${money(estimate.usd)}${estimate.lines.length ? ` (${estimate.lines.map((l) => l.what).join("; ")})` : ""}.`) : null,
     state.keepPreview && !running ? keepBox(job, state.keepPreview) : null,
+    !running ? runOptions(job) : null,
     h(
       "div",
       { class: "row" },
@@ -681,6 +682,35 @@ function drawStep4() {
     job.costs && (job.costs.rekognitionCalls || job.costs.llmCalls) ? h("p", { class: "hint mt12" }, `Spent so far: ${job.costs.rekognitionCalls} Rekognition calls, ${job.costs.llmCalls} Gemini calls (${Math.round(job.costs.llmInputTokens / 1000)}k tokens in).`) : null,
   );
   return h("div", { class: "layout" }, main, aside);
+}
+
+/** Choices for the run beyond the engine: crops, where sidecars go, Imagen's own retouching. */
+function runOptions(/** @type {any} */ job) {
+  const o = job.options ?? {};
+  const habit = job.style?.lightroom?.crop;
+  const cropsDefault = habit !== undefined && habit.share >= 0.5;
+  const cropsOn = o.proposeCrops ?? cropsDefault;
+  const toggle = (/** @type {string} */ label, /** @type {boolean} */ on, /** @type {(v: boolean) => unknown} */ set, /** @type {string} */ hint) =>
+    h("label", { class: "toggle" }, h("input", { type: "checkbox", checked: on, disabled: state.busy, onchange: (/** @type {Event} */ e) => set(/** @type {HTMLInputElement} */ (e.target).checked) }), h("span", {}, h("strong", {}, label), " ", h("span", { class: "hint" }, hint)));
+  const rows = [];
+  if (job.engine !== "imagen") {
+    rows.push(toggle("Propose crops", cropsOn, (v) => call("/api/options", [{ proposeCrops: v }]), habit && habit.share > 0 ? `Your references crop to ${habit.name} on ${Math.round(habit.share * 100)}% of frames; the model proposes a ${habit.name} crop where it helps, fitted so every face stays in. Nothing is cropped on disk: Lightroom applies it, and you can undo it there.` : "Your references do not crop, so no crops are proposed unless you ask."));
+  }
+  if (job.engine === "sidecar") {
+    rows.push(toggle("Sidecars beside the originals", o.sidecarsInDump === true, (v) => { if (!v || confirm("This writes one small .xmp file next to each selected RAW in the dump folder itself. The photos are not touched. Continue?")) call("/api/options", [{ sidecarsInDump: v }]); }, "Instead of placing the originals in for-lightroom: Lightroom imports the dump folder and reads the settings there. Nothing but .xmp files is written into the dump. Off: for-lightroom holds hard links (same drive, no space) or copies."));
+  }
+  if (job.engine === "imagen") {
+    const im = o.imagen ?? {};
+    const portraits = /portrait|wedding|people/i.test(job.imagen?.profileType ?? "");
+    rows.push(
+      toggle("Smooth skin", im.smoothSkin ?? portraits, (v) => call("/api/options", [{ imagen: { smoothSkin: v } }]), "Imagen's skin retouch on every frame."),
+      toggle("Straighten", im.straighten ?? true, (v) => call("/api/options", [{ imagen: { straighten: v } }]), "Level horizons and verticals."),
+      toggle("Crop", im.crop ?? false, (v) => call("/api/options", [{ imagen: { crop: v } }]), "Imagen's own crop suggestions."),
+      toggle("Subject mask", im.subjectMask ?? false, (v) => call("/api/options", [{ imagen: { subjectMask: v } }]), "Separate adjustments for the subject and the background."),
+    );
+  }
+  if (!rows.length) return null;
+  return h("div", { class: "field" }, h("label", {}, "Options"), h("div", { class: "toggles" }, rows));
 }
 
 const keepForm = { target: "" };
@@ -846,6 +876,7 @@ function drawStep5() {
     h("h2", {}, "Delivered"),
     h("p", { class: "lead" }, lead),
     c.awaiting ? lightroomBox(job) : null,
+    job.learning ? learningBox(job.learning) : null,
     h("p", { class: "notice" }, h("strong", {}, "The client gets what you approve."), " The gallery and the archive hold approved photos that are not flagged for retouch; everything else stays here for you. Reject sets a frame aside (recoverable from Cut)."),
     h(
       "div",
@@ -893,6 +924,20 @@ function drawStep5() {
     h("p", {}, "Full-size JPEGs are in ", h("code", {}, "edited\\"), "; the client gallery is ", h("code", {}, "gallery\\index.html"), " — upload or send that folder together with ", h("code", {}, "edited\\"), ". It shows only approved photos, with no levels, counts or unedited frames."),
   );
   return h("div", { class: "layout" }, main, aside);
+}
+
+/** What the last Lightroom export taught, and the lessons the style took from it. */
+function learningBox(/** @type {any} */ learning) {
+  if (!learning.corrected && !learning.lessons.length) return h("p", { class: "notice ok" }, `Your export matched the proposals on all ${learning.frames} frame${learning.frames === 1 ? "" : "s"}: nothing to learn this time.`);
+  return h(
+    "div",
+    { class: "notice" },
+    h("strong", {}, `What you changed in Lightroom (${learning.corrected} of ${learning.frames} frames)`),
+    learning.summary.length ? h("ul", { class: "plain" }, learning.summary.map((/** @type {string} */ s) => h("li", {}, s))) : null,
+    learning.lessons.length
+      ? h("p", { class: "m0" }, h("strong", {}, "The style learned: "), learning.lessons.map((/** @type {any} */ l) => `${l.path} ${l.median > 0 ? "+" : ""}${l.median} on ${l.frames} frames → base moved ${l.nudgedBy > 0 ? "+" : ""}${l.nudgedBy}`).join("; "), learning.canUndo ? h("button", { type: "button", class: "small ml8", disabled: state.busy, onclick: () => call("/api/learning/undo") }, "Undo") : null)
+      : null,
+  );
 }
 
 /** Studio name, watermark and web size for the client gallery; saved for every job. */
@@ -984,6 +1029,7 @@ function openDetail(/** @type {any} */ p) {
         rows.length ? h("dl", {}, rows.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])) : h("p", { class: "hint" }, "Not edited yet."),
         p.recipeSource ? h("p", { class: "hint" }, `Settings from ${p.recipeSource === "llm" ? "the model" : p.recipeSource === "imagen" ? "Imagen" : "measured statistics"}.`) : null,
         p.recipeNote ? h("p", { class: "notice warn" }, p.recipeNote) : null,
+        p.correction ? h("p", { class: "hint" }, `You changed in Lightroom: ${Object.entries(p.correction).map(([k, v]) => (k === "cropped" ? "cropped" : `${k} ${typeof v === "number" && v > 0 ? "+" : ""}${v}`)).join(", ")}.`) : null,
         j ? h("p", { class: "hint" }, `Culling judgement — sharp ${Math.round(j.sharpSubject * 100)}%, eyes ${Math.round(j.eyesOpen * 100)}%, expression ${Math.round(j.expression * 100)}%, composition ${Math.round(j.composition * 100)}%${j.technicalIssue ? ` · ${j.technicalIssue}` : ""}`) : null,
         p.eyesShut ? h("p", { class: "notice warn" }, "Rekognition: eyes shut on someone who matters.") : null,
         p.qc ? h("p", { class: p.qc.ok ? "notice ok" : "notice warn" }, `Quality check: ${p.qc.ok ? "passed" : p.qc.flags.join(", ") || "needs a look"} · style match ${p.qc.styleMatch}%${p.qc.note ? ` · ${p.qc.note}` : ""}`) : null,

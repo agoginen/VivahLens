@@ -69,6 +69,7 @@ describe("parseCrsToRecipe", () => {
   it("reads how the photographer's Lightroom was set up", () => {
     const xmp = `<rdf:Description xmlns:crs="x" crs:ProcessVersion="15.4" crs:WhiteBalance="As Shot" crs:Temperature="5050" crs:Tint="+15" crs:CameraProfile="Adobe Standard" crs:LensProfileEnable="1" crs:AutoLateralCA="1"/>`;
     expect(readLightroomSetup(xmp)).toEqual({ whiteBalance: "As Shot", temperature: 5050, tint: 15, cameraProfile: "Adobe Standard", processVersion: "15.4", lensProfile: true });
+    expect(readLightroomSetup(`<rdf:Description xmlns:crs="x" crs:HasCrop="True"/>`)).toEqual({ cropped: true });
     expect(readLightroomSetup(`<rdf:Description xmp:Rating="4"/>`)).toBeUndefined();
   });
 });

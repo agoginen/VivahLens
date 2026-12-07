@@ -1,6 +1,6 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import type { CullMetrics, CullReason, EditRecipe, EventType, FrameSubject, ImageStats, StyleProfile, VipLevel } from "@vivahlens/core";
+import type { Correction, CullMetrics, CullReason, EditRecipe, EventType, FrameSubject, ImageStats, Lesson, ReferenceLightroom, StyleProfile, VipLevel } from "@vivahlens/core";
 
 /** 3: frame kinds, face age and gender, cameras with clock offsets, keep ratios, corrections learned from exports. */
 export const JOB_VERSION = 3;
@@ -102,6 +102,10 @@ export interface Photo {
   sidecar?: { copy: string; xmp: string };
   edited?: { file: string; width: number; height: number; engine: Engine; thumb: string };
   qc?: { ok: boolean; flags: string[]; styleMatch: number; note?: string };
+  /** What the photographer changed in Lightroom against the proposal, read from the export. */
+  correction?: Correction;
+  /** Lightroom's bookkeeping in the export (white balance mode and values, crop), for anchors and lessons. */
+  exportSetup?: ReferenceLightroom;
   approved?: boolean;
   retouch?: boolean;
   retouchNote?: string;
@@ -212,13 +216,15 @@ export interface Job {
   cameras?: Camera[];
   keep?: KeepRules;
   options?: RunOptions;
+  /** What the last Lightroom export taught: moves seen, lessons taken into the style, and the style before them. */
+  learning?: { frames: number; corrected: number; lessons: Lesson[]; summary: string[]; previousStyle?: StyleProfile };
   style?: StyleProfile;
   /** The reference photos the style was learned from, for per-frame comparisons. */
   references: Reference[];
   stages: Record<StageId, StageState>;
   progress: Progress;
   faces: { available: boolean; reason?: string; detected: number; collectionId?: string };
-  imagen?: { projectUuid?: string; profileKey?: number; profileName?: string };
+  imagen?: { projectUuid?: string; profileKey?: number; profileName?: string; profileType?: string };
   costs: Costs;
   failure?: string;
   deliveredAt?: number;

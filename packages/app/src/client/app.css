@@ -123,6 +123,10 @@ main { flex: 1; width: min(1200px, 100% - 56px); margin: 0 auto 24px; }
 .keep-row input[type="number"] { width: 70px; }
 input.target { width: 90px; }
 input[type="number"] { border: 1px solid var(--line); border-radius: 10px; padding: 6px 8px; background: #fff; }
+.toggles { display: grid; gap: 8px; }
+.toggle { display: flex; gap: 10px; align-items: flex-start; font-size: 14px; }
+.toggle input { margin-top: 4px; }
+.ml8 { margin-left: 8px; }
 .legend { display: grid; gap: 8px; font-size: 14px; }
 .legend .lv { display: inline-grid; place-items: center; width: 44px; padding: 2px 0; border-radius: 6px; background: var(--accent-soft); color: var(--accent-ink); font-weight: 700; font-size: 12px; margin-right: 8px; }
 

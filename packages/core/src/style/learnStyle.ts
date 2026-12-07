@@ -1,4 +1,5 @@
 import type { EditRecipe } from "../recipe/editRecipe.js";
+import { COMMON_RATIOS, nameRatio } from "./crop.js";
 import { medianStats, type ImageStats } from "./imageStats.js";
 import { profileFromRecipes } from "./profileFromRecipes.js";
 import type { LightroomHabits, StyleProfile, StyleTargets } from "./styleProfile.js";
@@ -13,6 +14,9 @@ export interface ReferenceLightroom {
   cameraProfile?: string;
   processVersion?: string;
   lensProfile?: boolean;
+  /** The export is cropped; `aspect` is its short side over its long side (the crop's ratio, since an export is the cropped picture). */
+  cropped?: boolean;
+  aspect?: number;
   /** The camera that took the reference (see `cameraKey`), so as-shot readings are kept per camera. */
   camera?: string;
 }
@@ -79,6 +83,24 @@ export function lightroomHabits(references: readonly Reference[]): LightroomHabi
     asShot[camera] = { tempK: Math.round(median(temps)), tint: Math.round(median(tints)), frames: readings.length };
   }
   if (Object.keys(asShot).length) habits.asShot = asShot;
+
+  // Cropping: how often, and to which ratio (snapped to the common ones when close).
+  const withCrop = setups.filter((s) => s.cropped !== undefined);
+  if (withCrop.length) {
+    const ratios = withCrop.flatMap((s) => (s.cropped && s.aspect && s.aspect > 0 ? [Math.min(1, s.aspect)] : [])).sort((a, b) => a - b);
+    const share = withCrop.filter((s) => s.cropped).length / withCrop.length;
+    if (ratios.length) {
+      const counts = new Map<string, number[]>();
+      for (const r of ratios) {
+        const name = nameRatio(r);
+        counts.set(name, [...(counts.get(name) ?? []), r]);
+      }
+      const [name, list] = [...counts.entries()].sort((a, b) => b[1].length - a[1].length)[0]!;
+      habits.crop = { share: Math.round(share * 100) / 100, ratio: Math.round((COMMON_RATIOS[name] ?? median(list)) * 1000) / 1000, name };
+    } else {
+      habits.crop = { share: 0, ratio: 1, name: "none" };
+    }
+  }
   return Object.keys(habits).length ? habits : undefined;
 }
 
@@ -89,6 +111,7 @@ export function describeLightroom(habits: LightroomHabits): string {
   if (habits.lensCorrections !== undefined) parts.push(habits.lensCorrections ? "lens corrections on" : "lens corrections off");
   const anchors = Object.keys(habits.asShot ?? {}).length;
   if (anchors) parts.push(`as-shot white balance known for ${anchors} camera${anchors === 1 ? "" : "s"}`);
+  if (habits.crop && habits.crop.share >= 0.5) parts.push(`crops to ${habits.crop.name} on ${Math.round(habits.crop.share * 100)}% of frames`);
   return parts.join(", ");
 }
 

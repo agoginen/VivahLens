@@ -29,6 +29,8 @@ export const LightroomHabitsSchema = z.object({
    * only trustworthy anchor for writing a per-frame white-balance shift as the absolute values a RAW sidecar needs.
    */
   asShot: z.record(z.string(), z.object({ tempK: z.number(), tint: z.number(), frames: z.number().int().min(1) })).optional(),
+  /** How often the photographer crops, and to what ratio (short side over long, 4:5 → 0.8), from the exports' own sizes. */
+  crop: z.object({ share: z.number().min(0).max(1), ratio: z.number().min(0.2).max(1), name: z.string() }).optional(),
 });
 export type LightroomHabits = z.infer<typeof LightroomHabitsSchema>;
 

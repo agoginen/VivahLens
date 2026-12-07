@@ -292,6 +292,7 @@ export function readLightroomSetup(xmp: string): ReferenceLightroom | undefined 
     ...(s.CameraProfile && { cameraProfile: s.CameraProfile }),
     ...(s.ProcessVersion && { processVersion: s.ProcessVersion }),
     ...(flag("LensProfileEnable") !== undefined && { lensProfile: flag("LensProfileEnable") }),
+    ...(s.HasCrop !== undefined && { cropped: s.HasCrop === "True" }),
   };
   return Object.keys(setup).length ? setup : undefined;
 }

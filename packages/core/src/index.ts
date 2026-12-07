@@ -11,5 +11,7 @@ export * from "./style/profileFromRecipes.js";
 export * from "./style/imageStats.js";
 export * from "./style/learnStyle.js";
 export * from "./style/recipeFor.js";
+export * from "./style/crop.js";
+export * from "./style/corrections.js";
 export * from "./people/cluster.js";
 export * from "./people/vip.js";

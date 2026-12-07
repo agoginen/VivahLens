@@ -5,7 +5,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { z } from "zod";
-import { StyleProfileSchema, VivahError, VIP_LEVELS } from "@vivahlens/core";
+import { StyleProfileSchema, VivahError, VIP_LEVELS, type StyleProfile } from "@vivahlens/core";
 import { writeZip } from "@vivahlens/delivery";
 import { BrowseError, checkFolder, createFolder, listFolder, places, startFolder, type BrowseCode } from "./browse.js";
 import { counts, delivered, ENGINES, faceFile, forLightroomDir, loadJob, newJob, thumbFile, type Job, type Photo } from "./job.js";
@@ -44,6 +44,13 @@ const SplitFace = z.object({ personId: z.string().min(1).max(40), photoId: z.str
 const FindPerson = z.object({ file: z.string().min(1).max(4096), label: z.string().max(60).optional() }).strict();
 const CameraOffset = z.object({ key: z.string().min(1).max(200), offsetMs: z.number().int().min(-86_400_000 * 2).max(86_400_000 * 2) }).strict();
 const Keep = z.object({ share: z.object({ L2: z.number().min(0).max(1), L3: z.number().min(0).max(1), guest: z.number().min(0).max(1) }).partial().optional(), target: z.number().int().min(1).max(100_000).optional() }).strict();
+const Options = z
+  .object({
+    proposeCrops: z.boolean().optional(),
+    sidecarsInDump: z.boolean().optional(),
+    imagen: z.object({ crop: z.boolean().optional(), straighten: z.boolean().optional(), smoothSkin: z.boolean().optional(), subjectMask: z.boolean().optional() }).strict().optional(),
+  })
+  .strict();
 const Style = z.discriminatedUnion("mode", [
   z.object({ mode: z.literal("folder"), folder: FolderPath, name: z.string().min(1).max(60), save: z.boolean().optional() }),
   z.object({ mode: z.literal("sample") }),
@@ -121,6 +128,7 @@ const photoView = (p: Photo) => ({
   error: p.error,
   recipe: p.recipe?.adjustments,
   recipeNote: p.recipe?.notes,
+  correction: p.correction,
 });
 
 const jobView = (job: Job) => ({
@@ -134,6 +142,7 @@ const jobView = (job: Job) => ({
   cameras: job.cameras ?? [],
   keep: job.keep,
   options: job.options ?? {},
+  learning: job.learning && { frames: job.learning.frames, corrected: job.learning.corrected, lessons: job.learning.lessons, summary: job.learning.summary, canUndo: job.learning.previousStyle !== undefined },
   people: job.people,
   segments: job.segments,
   style: job.style && { id: job.style.id, name: job.style.name, summary: job.style.summary, source: job.style.source, references: job.style.references, imagenProfile: job.style.imagenProfile, lightroom: job.style.lightroom },
@@ -190,7 +199,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
   let monitor = new ServiceMonitor(services);
   let pipeline: Pipeline | undefined;
 
-  const deps = () => ({ pool, services, gallery: async () => (await studio.settings()).gallery });
+  const deps = () => ({ pool, services, gallery: async () => (await studio.settings()).gallery, saveStyle: (style: StyleProfile) => studio.saveStyle(style) });
 
   const state = async () => {
     const job = pipeline?.job;
@@ -357,6 +366,17 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
         const b = parse(Keep, body);
         const preview = idle().setKeep(b);
         return send(res, 200, { preview, state: await state() });
+      }
+      case "/api/options": {
+        const b = parse(Options, body);
+        const p = idle();
+        p.job.options = { ...p.job.options, ...b, ...(b.imagen && { imagen: { ...p.job.options?.imagen, ...b.imagen } }) };
+        p.saver.touch();
+        return send(res, 200, await state());
+      }
+      case "/api/learning/undo": {
+        await idle().undoLearning();
+        return send(res, 200, await state());
       }
       case "/api/style": {
         const b = parse(Style, body);

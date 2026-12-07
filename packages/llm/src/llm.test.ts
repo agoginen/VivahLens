@@ -150,6 +150,20 @@ describe("prompts", () => {
     expect(kept).toEqual({ exposure: 0.1, highlights: -10 });
   });
 
+  it("asks for a crop only when the photographer crops, and passes a sane one back for fitting", async () => {
+    const { fetchImpl, sent } = fakeGemini((s) => {
+      const schema = s.body.generationConfig.responseSchema as { properties: Record<string, unknown> };
+      return { answer: { exposure: 0.2, whiteBalanceShift: { kelvin: 0, tint: 0 }, ...("crop" in schema.properties && { crop: { left: 0.1, top: 0.05, width: 0.7, height: 0.9 } }) } };
+    });
+    const c = client(fetchImpl);
+    const plain = await proposeFrameSettings(c, { frame: img(3), references: [], base: {}, description: "x" });
+    expect(plain.cropWanted).toBeUndefined();
+    expect((sent[0]!.body.generationConfig.responseSchema as { properties: Record<string, unknown> }).properties.crop).toBeUndefined();
+    const cropped = await proposeFrameSettings(c, { frame: img(3), references: [], base: {}, description: "x", crop: { name: "4:5" } });
+    expect(cropped.cropWanted).toEqual({ x: 0.1, y: 0.05, width: 0.7, height: 0.9 });
+    expect(JSON.stringify(sent[1]!.body.contents[0]!.parts)).toMatch(/usually crops to 4:5/);
+  });
+
   it("qualityVerdict returns a bounded score and known issues", async () => {
     const c = client(fakeGemini(() => ({ answer: { styleMatch: 140, issues: ["skin", "bogus"], retouch: true, note: "soften" } })).fetchImpl);
     expect(await qualityVerdict(c, { after: img(), references: [img(2)] })).toEqual({ styleMatch: 100, issues: ["skin"], retouch: true, note: "soften" });

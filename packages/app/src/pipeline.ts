@@ -4,13 +4,17 @@ import {
   cameraKey,
   cameraName,
   clusterMatches,
+  correctionFrom,
   cullFromMetrics,
   DEFAULT_KEEP_SHARE,
   EVENT_PARTS,
+  fitCrop,
   frameLevel,
   groupBursts,
   learnStyle,
   levelOrder,
+  MIN_LESSON_FRAMES,
+  nudgeStyle,
   qualityCheck,
   recipeFor,
   SAMPLE_STYLE,
@@ -31,7 +35,7 @@ import {
 import { asLightroomApplies, parseCrsToRecipe, readLightroomSetup, recipeToXmp, type CrsContext } from "@vivahlens/adobe";
 import type { ImagePart } from "@vivahlens/llm";
 import { judgeFrames, labelSegments, proposeFrameSettings, proposeStyle, qualityVerdict } from "@vivahlens/llm";
-import { analyzePhoto, insertXmpPacket, RAW_EXTENSIONS, scanFolder } from "@vivahlens/ingest";
+import { analyzePhoto, findXmpPacket, insertXmpPacket, RAW_EXTENSIONS, scanFolder } from "@vivahlens/ingest";
 import { writeGallery, type GalleryOptions } from "./gallery.js";
 import { afterThumbFile, counts, delivered, editedDir, faceFile, forLightroomDir, JobSaver, log, previewFile, referenceFile, smallFile, STAGES, thumbFile, timeOf, workingName, type Job, type Photo, type PhotoKind, type StageId } from "./job.js";
 import { COLLECTION_PREFIX, type Services } from "./services.js";
@@ -42,6 +46,8 @@ export interface PipelineDeps {
   services: Services;
   /** The studio's gallery settings (name, watermark, web size), read when the gallery is written. */
   gallery?: () => Promise<GalleryOptions | undefined>;
+  /** Keeps a style the job changed (a lesson from the photographer's corrections) for future jobs. */
+  saveStyle?: (style: StyleProfile) => Promise<unknown>;
 }
 
 /** What the keep rules would leave, per level and kind. */
@@ -113,6 +119,43 @@ export const exportStem = (name: string): string => path.parse(name).name.toLowe
 
 /** The names an export of this photo may come back under: our working name or the photographer's original. */
 export const exportKeys = (photo: Pick<Photo, "id" | "name">): string[] => [exportStem(workingName(photo)), exportStem(photo.name)];
+
+/**
+ * Puts an original into the hand-off folder: a hard link when the file system allows it (same volume: no space used,
+ * and the bytes are the original's), else a copy. `link` is injectable for tests.
+ */
+export async function placeOriginal(source: string, dest: string, link: (src: string, dst: string) => Promise<void> = (s, d) => fs.link(s, d)): Promise<"linked" | "copied"> {
+  try {
+    await link(source, dest);
+    return "linked";
+  } catch {
+    await fs.copyFile(source, dest);
+    return "copied";
+  }
+}
+
+/** Whether two paths are on the same drive (Windows) or the same root; a hard link is possible only then. */
+export const sameVolume = (a: string, b: string): boolean => {
+  const root = (p: string) => path.parse(path.resolve(p)).root.toLowerCase();
+  return root(a) === root(b);
+};
+
+/** Free bytes on the volume holding `dir`, or undefined when the platform cannot say. */
+async function freeBytes(dir: string): Promise<number | undefined> {
+  try {
+    const s = await fs.statfs(dir);
+    return Number(s.bavail) * Number(s.bsize);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Imagen's own retouching, from the job's choices, else sensible defaults for the profile's kind of photography. */
+export function imagenEditOptions(job: Pick<Job, "options" | "imagen">): { crop: boolean; straighten: boolean; smoothSkin: boolean; subjectMask: boolean } {
+  const o = job.options?.imagen ?? {};
+  const portraits = /portrait|wedding|people/i.test(job.imagen?.profileType ?? "");
+  return { crop: o.crop ?? false, straighten: o.straighten ?? true, smoothSkin: o.smoothSkin ?? portraits, subjectMask: o.subjectMask ?? false };
+}
 
 /** Everything that happens to one job, from reading the dump to the gallery. One thing runs at a time per job. */
 export class Pipeline {
@@ -514,7 +557,8 @@ export class Pipeline {
           const r = await this.deps.pool.reference(ref, file);
           const recipe = r.xmp ? parseCrsToRecipe(r.xmp) : undefined;
           const setup = r.xmp ? readLightroomSetup(r.xmp) : undefined;
-          measured.push({ stats: r.stats, file, ...(recipe && { recipe }), ...(setup && { lightroom: { ...setup, ...(r.camera && { camera: r.camera }) } }) });
+          const aspect = r.width > 0 && r.height > 0 ? Math.min(r.width, r.height) / Math.max(r.width, r.height) : undefined;
+          measured.push({ stats: r.stats, file, ...(recipe && { recipe }), ...(setup && { lightroom: { ...setup, ...(r.camera && { camera: r.camera }), ...(setup.cropped && aspect && { aspect }) } }) });
         } catch (err) {
           if (isAbort(err)) throw err;
           log(job, `Reference skipped: ${path.basename(ref.path)} (${(err as Error).message})`);
@@ -558,7 +602,7 @@ export class Pipeline {
   useImagenProfile(profile: { key: number; name: string; type: string }): StyleProfile {
     const style: StyleProfile = { id: `imagen-${profile.key}`, name: profile.name, version: 1, summary: `Imagen ${profile.type} profile "${profile.name}": Imagen edits every selected photo with it.`, baseAdjustments: {}, source: "imagen", imagenProfile: String(profile.key) };
     this.job.style = style;
-    this.job.imagen = { ...this.job.imagen, profileKey: profile.key, profileName: profile.name };
+    this.job.imagen = { ...this.job.imagen, profileKey: profile.key, profileName: profile.name, profileType: profile.type };
     this.job.engine = "imagen";
     log(this.job, `Style: Imagen profile ${profile.name}`);
     this.saver.touch();
@@ -592,6 +636,7 @@ export class Pipeline {
       await this.stage("cull", signal, () => this.cull(signal));
       await this.stage("rank", signal, () => this.rank(signal));
       const queue = job.photos.filter((p) => p.state === "selected").sort((a, b) => levelOrder(a.level ?? "guest") - levelOrder(b.level ?? "guest") || timeOf(a, job) - timeOf(b, job));
+      await this.checkHandoffSpace(queue);
       job.stages.qc = "running";
       await this.stage("edit", signal, () => this.edit(queue, signal));
       job.stages.qc = "done";
@@ -937,6 +982,13 @@ export class Pipeline {
     });
   }
 
+  /** Whether this run proposes crops: the photographer's choice, else when the references crop more often than not. */
+  private proposeCrops(): { name: string; ratio: number } | undefined {
+    const habit = this.job.style?.lightroom?.crop;
+    const on = this.job.options?.proposeCrops ?? (habit !== undefined && habit.share >= 0.5);
+    return on && habit && habit.ratio > 0 ? { name: habit.name, ratio: habit.ratio } : undefined;
+  }
+
   /** The develop settings for one frame: the model's reading of the frame against the references, else the measured steer. */
   private async settingsFor(photo: Photo, style: StyleProfile): Promise<void> {
     const llm = this.deps.services.llm;
@@ -947,8 +999,11 @@ export class Pipeline {
         const refs = [...job.references].sort((a, b) => distance(a.stats, photo.stats!) - distance(b.stats, photo.stats!)).slice(0, NEAREST_REFERENCES);
         const references = (await Promise.all(refs.map((r) => image(r.file).catch(() => undefined)))).filter((r): r is ImagePart => r !== undefined);
         const frame = await image((await exists(smallFile(job.output, photo.id))) ? smallFile(job.output, photo.id) : thumbFile(job.output, photo.id));
-        const adjustments = await proposeFrameSettings(llm, { frame, references, base: style.baseAdjustments, description: style.summary });
-        photo.recipe = { version: "1.0", assetType: "photo", sourceStyleProfileId: style.id, adjustments };
+        const crop = this.proposeCrops();
+        const { cropWanted, ...adjustments } = await proposeFrameSettings(llm, { frame, references, base: style.baseAdjustments, description: style.summary, ...(crop && { crop: { name: crop.name } }) });
+        // The model's rectangle is fitted to the ratio and kept clear of every face; no fit, no crop.
+        const fitted = crop && cropWanted && photo.width && photo.height ? fitCrop({ wanted: cropWanted, ratio: crop.ratio, frame: { width: photo.width, height: photo.height }, faces: (photo.faces ?? []).map((f) => ({ x: f.box[0], y: f.box[1], width: f.box[2], height: f.box[3] })) }) : undefined;
+        photo.recipe = { version: "1.0", assetType: "photo", sourceStyleProfileId: style.id, adjustments: { ...adjustments, ...(fitted && { crop: fitted }) } };
         photo.recipeSource = "llm";
         return;
       } catch (err) {
@@ -1025,19 +1080,50 @@ export class Pipeline {
     await fs.mkdir(dir, { recursive: true });
     const base = workingName(photo);
     const ext = path.extname(photo.path).toLowerCase();
-    const copy = path.join(dir, `${base}${ext}`);
-    const xmpFile = path.join(dir, `${base}.xmp`);
+    const isJpeg = ext === ".jpg" || ext === ".jpeg";
     const { recipe, ctx } = this.settle(photo);
     const { xmp } = recipeToXmp(recipe, ctx);
-    // Lightroom reads a sidecar beside a RAW file, but for a JPEG only the packet inside the file itself.
-    if (ext === ".jpg" || ext === ".jpeg") await fs.writeFile(copy, insertXmpPacket(await fs.readFile(photo.path), xmp));
-    else if (!(await exists(copy))) await fs.copyFile(photo.path, copy);
-    await fs.writeFile(xmpFile, xmp);
-    photo.sidecar = { copy, xmp: xmpFile };
+    if (job.options?.sidecarsInDump && !isJpeg) {
+      // The photographer asked for sidecars beside the originals: Lightroom imports the dump itself. The only thing written into it is the .xmp.
+      const xmpFile = path.join(path.dirname(photo.path), `${path.parse(photo.path).name}.xmp`);
+      await fs.writeFile(xmpFile, xmp);
+      photo.sidecar = { copy: photo.path, xmp: xmpFile };
+    } else {
+      const copy = path.join(dir, `${base}${ext}`);
+      const xmpFile = path.join(dir, `${base}.xmp`);
+      // Lightroom reads a sidecar beside a RAW file, but for a JPEG only the packet inside the file itself.
+      if (isJpeg) await fs.writeFile(copy, insertXmpPacket(await fs.readFile(photo.path), xmp));
+      else if (!(await exists(copy))) await placeOriginal(photo.path, copy);
+      await fs.writeFile(xmpFile, xmp);
+      photo.sidecar = { copy, xmp: xmpFile };
+    }
     const preview = previewFile(job.output, photo.id);
     await this.deps.pool.preview(thumbFile(job.output, photo.id), recipe, preview).catch(() => undefined);
     if (await exists(preview)) photo.preview = preview;
     photo.state = "awaiting-export";
+  }
+
+  /**
+   * Before the sidecar engine runs: the hand-off folder holds the originals as hard links when it is on the dump's drive
+   * (no space at all); on another drive they are copies, which must fit.
+   */
+  private async checkHandoffSpace(queue: readonly Photo[]): Promise<void> {
+    const job = this.job;
+    if (job.engine !== "sidecar" || job.options?.sidecarsInDump) return;
+    const raws = queue.filter((p) => !/\.jpe?g$/i.test(p.path));
+    if (raws.length === 0) return;
+    if (sameVolume(job.input, job.output)) {
+      log(job, `${raws.length} original(s) will be hard-linked into for-lightroom: same drive, no extra space.`);
+      return;
+    }
+    let bytes = 0;
+    for (const p of raws) bytes += await fs.stat(p.path).then((s) => s.size, () => 0);
+    const free = await freeBytes(job.output);
+    const gb = (n: number) => `${(n / 1e9).toFixed(1)} GB`;
+    if (free !== undefined && bytes > free) {
+      throw new VivahError("EXPORT_FAILED", `for-lightroom needs ${gb(bytes)} for copies of the originals (the dump and the delivery folder are on different drives) but only ${gb(free)} is free. Choose a Deliver-to folder on the dump's drive, turn on "sidecars beside the originals", or pick the Imagen or Adobe engine.`);
+    }
+    log(job, `${raws.length} original(s) will be copied into for-lightroom (${gb(bytes)}; the dump and the delivery folder are on different drives).`);
   }
 
   /** Imagen edits the whole selection as one project: upload, edit with the profile, export, download. */
@@ -1058,7 +1144,7 @@ export class Pipeline {
         if (u.stage === "export" && u.done === 1) log(job, "Imagen: exporting finished JPEGs…");
       };
       await imagen.upload(uuid, files, onProgress, signal);
-      const xmps = await imagen.edit(uuid, { profileKey, photographyType: job.eventType === "wedding" ? "WEDDING" : "EVENTS" }, onProgress, signal);
+      const xmps = await imagen.edit(uuid, { profileKey, photographyType: job.eventType === "wedding" ? "WEDDING" : "EVENTS", ...imagenEditOptions(job) }, onProgress, signal);
       await fs.mkdir(forLightroomDir(job.output), { recursive: true });
       for (const [name, xmp] of xmps) await fs.writeFile(path.join(forLightroomDir(job.output), path.basename(name)), xmp);
       const exported = await imagen.export(uuid, editedDir(job.output), onProgress, signal);
@@ -1168,6 +1254,7 @@ export class Pipeline {
         else if (photo.edited?.file !== file || (await fs.stat(file)).mtimeMs > (job.deliveredAt ?? 0)) {
           try {
             await this.finishEdited(photo, file, "sidecar");
+            await this.readCorrection(photo, file);
             matched++;
           } catch (err) {
             if (isAbort(err) || fatal(err)) throw err;
@@ -1179,6 +1266,7 @@ export class Pipeline {
       if (matched) {
         await this.refreshGallery();
         job.deliveredAt = Date.now();
+        await this.learnFromCorrections();
       }
       log(job, `Lightroom export: ${matched} photo(s) taken in${unmatched.length ? `, ${unmatched.length} file(s) not recognised` : ""}.`);
       return { matched, unmatched };
@@ -1187,6 +1275,85 @@ export class Pipeline {
       this.busy = false;
       await this.saver.flush();
     }
+  }
+
+  /** What the photographer changed in Lightroom against the proposal, read from the export's own develop settings. */
+  private async readCorrection(photo: Photo, file: string): Promise<void> {
+    if (!photo.recipe) return;
+    const xmp = findXmpPacket(await fs.readFile(file));
+    const final = xmp ? parseCrsToRecipe(xmp) : undefined;
+    if (!final) {
+      photo.correction = undefined;
+      return;
+    }
+    const setup = xmp ? readLightroomSetup(xmp) : undefined;
+    const key = cameraKey(photo.camera);
+    const anchor = key ? this.job.style?.lightroom?.asShot?.[key] : undefined;
+    photo.correction = correctionFrom(photo.recipe.adjustments, final.adjustments, setup, anchor && { tempK: anchor.tempK, tint: anchor.tint });
+    photo.exportSetup = setup;
+  }
+
+  /**
+   * After an export comes back: consistent moves over enough frames nudge the saved style, and As Shot exports from the
+   * dump's own camera refresh its white-balance anchor. The previous style is kept for an undo.
+   */
+  private async learnFromCorrections(): Promise<void> {
+    const job = this.job;
+    const style = job.style;
+    if (!style) return;
+    const edited = job.photos.filter((p) => p.state === "edited" && p.edited?.engine === "sidecar" && p.recipe);
+    const corrections = edited.flatMap((p) => (p.correction ? [p.correction] : []));
+    const learning: NonNullable<Job["learning"]> = { frames: edited.length, corrected: corrections.length, lessons: [], summary: [] };
+    const paths = ["exposure", "contrast", "highlights", "shadows", "whites", "blacks"] as const;
+    for (const key of paths) {
+      const moves = corrections.flatMap((c) => (c[key] !== undefined ? [c[key]!] : []));
+      if (!moves.length) continue;
+      const up = moves.filter((m) => m > 0).length;
+      learning.summary.push(`${key} moved on ${moves.length} of ${edited.length} (${up} up, ${moves.length - up} down)`);
+    }
+    const cropped = corrections.filter((c) => c.cropped).length;
+    if (cropped) learning.summary.push(`${cropped} cropped by hand`);
+    const wb = corrections.filter((c) => c.shiftK !== undefined || c.shiftTint !== undefined).length;
+    if (wb) learning.summary.push(`white balance changed on ${wb}`);
+
+    // The camera's As Shot reading, straight from this dump's exports: the best anchor there is.
+    const byCamera = new Map<string, { tempK: number; tint: number }[]>();
+    for (const p of edited) {
+      const key = cameraKey(p.camera);
+      const s = p.exportSetup;
+      if (key && s?.whiteBalance === "As Shot" && s.temperature !== undefined && s.tint !== undefined && p.whiteBalance === "manual") byCamera.set(key, [...(byCamera.get(key) ?? []), { tempK: s.temperature, tint: s.tint }]);
+    }
+    let nextStyle: StyleProfile = style;
+    for (const [camera, readings] of byCamera) {
+      if (readings.length < 2) continue;
+      const temps = readings.map((r) => r.tempK).sort((a, b) => a - b);
+      const tints = readings.map((r) => r.tint).sort((a, b) => a - b);
+      if (temps[temps.length - 1]! - temps[0]! > 150) continue;
+      const anchor = { tempK: temps[temps.length >> 1]!, tint: tints[tints.length >> 1]!, frames: readings.length };
+      nextStyle = { ...nextStyle, lightroom: { ...nextStyle.lightroom, asShot: { ...nextStyle.lightroom?.asShot, [camera]: anchor } } };
+      learning.summary.push(`Lightroom reads ${camera}'s as-shot balance as ${anchor.tempK} K / ${anchor.tint > 0 ? "+" : ""}${anchor.tint} (${anchor.frames} exports)`);
+    }
+    const nudged = nudgeStyle(nextStyle, corrections);
+    learning.lessons = nudged.lessons;
+    if (nudged.lessons.length || nextStyle !== style) {
+      learning.previousStyle = style;
+      job.style = nudged.lessons.length ? nudged.style : nextStyle;
+      await this.deps.saveStyle?.(job.style).catch(() => undefined);
+      for (const l of nudged.lessons) log(job, `You moved ${l.path} by ${l.median > 0 ? "+" : ""}${l.median} on ${l.frames} frames; the style's base ${l.path} moved by ${l.nudgedBy > 0 ? "+" : ""}${l.nudgedBy}.`);
+    } else if (corrections.length) {
+      learning.summary.push(`${corrections.length} frame(s) changed; a move needs ${MIN_LESSON_FRAMES} frames going the same way before the style learns it`);
+    }
+    job.learning = learning;
+  }
+
+  /** Puts the style back as it was before the last lesson. */
+  async undoLearning(): Promise<void> {
+    const previous = this.job.learning?.previousStyle;
+    if (!previous) return;
+    this.job.style = previous;
+    this.job.learning = { ...this.job.learning!, lessons: [], previousStyle: undefined, summary: [...this.job.learning!.summary, "lesson undone"] };
+    await this.deps.saveStyle?.(previous).catch(() => undefined);
+    await this.saver.save();
   }
 
   /** Brings cut frames back and edits them. */

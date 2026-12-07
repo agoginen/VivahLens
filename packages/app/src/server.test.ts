@@ -1,9 +1,10 @@
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import jpeg from "jpeg-js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { findXmpPacket, insertXmpPacket } from "@vivahlens/ingest";
 import { GeminiClient } from "@vivahlens/llm";
 import { RekognitionClient } from "@vivahlens/rekognition";
 import { loadJob, workingName } from "./job.js";
@@ -283,16 +284,31 @@ describe("the five steps through the server", () => {
     const preview = await fetch(`${base}/api/after/${waiting[0].id}?t=${token}`);
     expect(preview.headers.get("content-type")).toBe("image/jpeg");
 
-    // The photographer exports from Lightroom into `edited`: here, the copies themselves stand in for the exports.
+    // The photographer exports from Lightroom into `edited`: here, the copies themselves stand in for the exports, except
+    // one, which the photographer "brightened by a tenth of a stop" in Lightroom before exporting.
     const editedDir = path.join(s.job.output, "edited");
     mkdirSync(editedDir, { recursive: true });
-    for (const name of readdirSync(path.join(s.job.output, "for-lightroom")).filter((n) => n.endsWith(".jpg"))) copyFileSync(path.join(s.job.output, "for-lightroom", name), path.join(editedDir, name));
+    const handoffNames = readdirSync(path.join(s.job.output, "for-lightroom")).filter((n) => n.endsWith(".jpg"));
+    for (const [i, name] of handoffNames.entries()) {
+      const bytes = readFileSync(path.join(s.job.output, "for-lightroom", name));
+      if (i === 0) {
+        const xmp = findXmpPacket(bytes)!;
+        expect(xmp).toMatch(/crs:Exposure2012="\+0\.30"/);
+        writeFileSync(path.join(editedDir, name), insertXmpPacket(bytes, xmp.replace(/crs:Exposure2012="\+0\.30"/, 'crs:Exposure2012="+0.40"').replace(/crs:HasSettings="True"/, 'crs:HasSettings="True" crs:HasCrop="True" crs:CropLeft="0.1" crs:CropTop="0" crs:CropRight="0.9" crs:CropBottom="1"')));
+      } else writeFileSync(path.join(editedDir, name), bytes);
+    }
     writeFileSync(path.join(editedDir, "stray.jpg"), photo({ noise: 10, size: 64 }));
     const scanned = await api("POST", "/api/scan-edited", {});
     expect(scanned.body).toMatchObject({ matched: 4, unmatched: ["stray.jpg"] });
     s = scanned.body.state;
     expect(s.job.counts).toMatchObject({ edited: 4, awaiting: 0, details: 1, delivered: 0 });
     expect(s.job.counts.byLevel).toEqual({ L1: 2, L2: 1, L3: 0, guest: 0 });
+    // The export's own settings say what the photographer changed; one frame is too few for a lesson.
+    const corrected = (await api("GET", "/api/photos")).body.photos.filter((p: any) => p.correction) as any[];
+    expect(corrected).toHaveLength(1);
+    expect(corrected[0].correction).toEqual({ exposure: 0.1, cropped: true });
+    expect(s.job.learning).toMatchObject({ frames: 4, corrected: 1, lessons: [], canUndo: false });
+    expect(s.job.learning.summary.join(" ")).toMatch(/exposure moved on 1 of 4/);
     const delivered = (await api("GET", "/api/photos")).body.photos.filter((p: any) => p.state === "edited") as any[];
     for (const p of delivered) {
       expect(p.engine).toBe("sidecar");

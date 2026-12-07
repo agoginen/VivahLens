@@ -70,8 +70,8 @@ export class WorkerPool {
     return this.submit({ op: "crop", jpegFile, outFile, box, size }) as Promise<void>;
   }
 
-  reference(asset: AssetRef, outFile: string): Promise<{ stats: ImageStats; xmp?: string; camera?: string }> {
-    return this.submit({ op: "reference", asset, outFile }) as Promise<{ stats: ImageStats; xmp?: string; camera?: string }>;
+  reference(asset: AssetRef, outFile: string): Promise<{ stats: ImageStats; xmp?: string; camera?: string; width: number; height: number }> {
+    return this.submit({ op: "reference", asset, outFile }) as Promise<{ stats: ImageStats; xmp?: string; camera?: string; width: number; height: number }>;
   }
 
   deliver(req: Omit<Extract<WorkerRequest, { op: "deliver" }>, "id" | "op">): Promise<void> {

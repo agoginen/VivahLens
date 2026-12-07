@@ -114,12 +114,12 @@ async function crop(req: Extract<WorkerRequest, { op: "crop" }>): Promise<void> 
   await writeFile(req.outFile, encodeJpeg(downscale({ width: w, height: h, data }, req.size), 85));
 }
 
-/** A reference photo for style learning: a small copy on disk, its measurements, any Lightroom settings it carries and the camera that took it. */
-async function reference(req: Extract<WorkerRequest, { op: "reference" }>): Promise<{ stats: ImageStats; xmp?: string; camera?: string }> {
+/** A reference photo for style learning: a small copy on disk, its measurements, any Lightroom settings it carries, the camera that took it and its size. */
+async function reference(req: Extract<WorkerRequest, { op: "reference" }>): Promise<{ stats: ImageStats; xmp?: string; camera?: string; width: number; height: number }> {
   const a = await analyzePhoto(req.asset, { thumbEdge: SMALL_EDGE });
   await writeFile(req.outFile, Buffer.from(a.thumb.dataBase64, "base64"));
   const camera = cameraKey(a.exif.make, a.exif.model);
-  return { stats: a.stats, ...(a.xmp && { xmp: a.xmp }), ...(camera && { camera }) };
+  return { stats: a.stats, width: a.width, height: a.height, ...(a.xmp && { xmp: a.xmp }), ...(camera && { camera }) };
 }
 
 async function handle(req: WorkerRequest): Promise<unknown> {
