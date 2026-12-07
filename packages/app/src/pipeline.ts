@@ -84,6 +84,15 @@ const exists = (file: string): Promise<boolean> => fs.stat(file).then(() => true
 /** How far apart two measured looks are, for picking the references that resemble a frame. */
 const distance = (a: ImageStats, b: ImageStats): number => Math.hypot((a.meanL - b.meanL) / 20, (a.stdL - b.stdL) / 15, (a.meanA - b.meanA) / 10, (a.meanB - b.meanB) / 10);
 
+/**
+ * What a Lightroom export is called, reduced to something that can be matched: no extension (nor a doubled one,
+ * `IMG_1.jpg.jpeg`), no `-2` that Lightroom adds for a name clash, lower case.
+ */
+export const exportStem = (name: string): string => path.parse(name).name.toLowerCase().replace(/(\.jpe?g)+$/i, "").replace(/-\d+$/, "");
+
+/** The names an export of this photo may come back under: our working name or the photographer's original. */
+export const exportKeys = (photo: Pick<Photo, "id" | "name">): string[] => [exportStem(workingName(photo)), exportStem(photo.name)];
+
 /** Everything that happens to one job, from reading the dump to the gallery. One thing runs at a time per job. */
 export class Pipeline {
   private abort = new AbortController();
@@ -398,9 +407,11 @@ export class Pipeline {
    */
   private async cull(signal: AbortSignal): Promise<void> {
     const job = this.job;
-    const candidates = job.photos.filter((p) => p.cull && p.state !== "failed" && p.state !== "edited" && p.state !== "awaiting-export" && !p.restored);
+    // Frames that failed while editing (a service hiccup) go back in; frames the scan could not read have no cull metrics and stay out.
+    const candidates = job.photos.filter((p) => p.cull && p.state !== "edited" && p.state !== "awaiting-export" && !p.restored);
     for (const p of candidates) {
       p.state = "selected";
+      p.error = undefined;
       p.cutReason = undefined;
       p.cutNote = undefined;
       p.keptInstead = undefined;
@@ -607,13 +618,19 @@ export class Pipeline {
     if (photo.recipe && photo.recipeSource === (llm ? "llm" : "stats")) return;
     const job = this.job;
     if (llm && photo.stats) {
-      const refs = [...job.references].sort((a, b) => distance(a.stats, photo.stats!) - distance(b.stats, photo.stats!)).slice(0, NEAREST_REFERENCES);
-      const references = (await Promise.all(refs.map((r) => image(r.file).catch(() => undefined)))).filter((r): r is ImagePart => r !== undefined);
-      const frame = await image((await exists(smallFile(job.output, photo.id))) ? smallFile(job.output, photo.id) : thumbFile(job.output, photo.id));
-      const adjustments = await proposeFrameSettings(llm, { frame, references, base: style.baseAdjustments, description: style.summary });
-      photo.recipe = { version: "1.0", assetType: "photo", sourceStyleProfileId: style.id, adjustments };
-      photo.recipeSource = "llm";
-      return;
+      try {
+        const refs = [...job.references].sort((a, b) => distance(a.stats, photo.stats!) - distance(b.stats, photo.stats!)).slice(0, NEAREST_REFERENCES);
+        const references = (await Promise.all(refs.map((r) => image(r.file).catch(() => undefined)))).filter((r): r is ImagePart => r !== undefined);
+        const frame = await image((await exists(smallFile(job.output, photo.id))) ? smallFile(job.output, photo.id) : thumbFile(job.output, photo.id));
+        const adjustments = await proposeFrameSettings(llm, { frame, references, base: style.baseAdjustments, description: style.summary });
+        photo.recipe = { version: "1.0", assetType: "photo", sourceStyleProfileId: style.id, adjustments };
+        photo.recipeSource = "llm";
+        return;
+      } catch (err) {
+        // A model hiccup must not lose the frame: the measured steer toward the look stands in, and the log says so.
+        if (isAbort(err) || fatal(err)) throw err;
+        log(job, `Settings for ${photo.name} from measurements (model: ${(err as Error).message})`);
+      }
     }
     photo.recipe = photo.stats ? recipeFor(photo.stats, style) : { version: "1.0", assetType: "photo", sourceStyleProfileId: style.id, adjustments: style.baseAdjustments };
     photo.recipeSource = "stats";
@@ -757,17 +774,14 @@ export class Pipeline {
       const names = (await fs.readdir(dir).catch(() => [] as string[])).filter((n) => /\.jpe?g$/i.test(n));
       const waiting = job.photos.filter((p) => p.state === "awaiting-export" || (p.state === "edited" && p.edited?.engine === "sidecar"));
       const byBase = new Map<string, Photo>();
-      for (const p of waiting) {
-        byBase.set(workingName(p).toLowerCase(), p);
-        byBase.set(path.parse(p.name).name.toLowerCase(), p);
-      }
+      for (const p of waiting) for (const key of exportKeys(p)) byBase.set(key, p);
       let matched = 0;
       const unmatched: string[] = [];
       this.progress("edit", 0, names.length);
       let done = 0;
       await parallel(names, this.deps.pool.size, signal, async (name) => {
         const file = path.join(dir, name);
-        const photo = byBase.get(path.parse(name).name.toLowerCase()) ?? byBase.get(path.parse(name).name.replace(/-\d+$/, "").toLowerCase());
+        const photo = byBase.get(exportStem(name));
         if (!photo) unmatched.push(name);
         else if (photo.edited?.file !== file || (await fs.stat(file)).mtimeMs > (job.deliveredAt ?? 0)) {
           try {

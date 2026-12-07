@@ -72,7 +72,7 @@ function fakeGemini() {
       // A flat, noiseless frame compresses to a much smaller JPEG: that is the "blurry" one.
       const frames = ids.map((id, i) => {
         const blurry = images[i]!.inlineData.data.length < 6000;
-        return { id, sharpSubject: blurry ? 0.1 : 0.9, eyesOpen: 1, expression: 0.8, composition: 0.7, technicalIssue: blurry ? "missed focus" : null, unusable: blurry };
+        return { id, sharpSubject: blurry ? 10 : 90, eyesOpen: 100, expression: 80, composition: 70, technicalIssue: blurry ? "missed focus" : null, unusable: blurry };
       });
       answer = { frames, keep: groups };
     } else if (text.includes("Name each part")) {

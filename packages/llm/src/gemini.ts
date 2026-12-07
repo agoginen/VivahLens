@@ -103,6 +103,7 @@ export class GeminiClient {
   /** One JSON answer. Retries rate limits and overload, falls back to the next model when one is unavailable. */
   async json<T>(req: JsonRequest<T>): Promise<T> {
     let lastError: VivahError | undefined;
+    let nudged = false;
     for (let m = 0; m < this.models.length; m++) {
       const model = this.models[m]!;
       for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -112,6 +113,16 @@ export class GeminiClient {
           return outcome.value;
         }
         lastError = outcome.error;
+        if (outcome.kind === "cut-off") {
+          // Schema-bound decoding at temperature 0 can lock into a runaway number ("10.000000000000002E-15000…") that
+          // only ends at the output limit. A little randomness breaks the loop; a second cut-off is given up on.
+          if (!nudged) {
+            nudged = true;
+            req = { ...req, temperature: Math.max(0.5, req.temperature ?? 0), maxOutputTokens: (req.maxOutputTokens ?? 4096) * 2 };
+            continue;
+          }
+          throw outcome.error;
+        }
         if (outcome.kind === "retry" && attempt < MAX_ATTEMPTS) {
           await this.sleep(outcome.afterMs ?? Math.min(20_000, 1000 * 2 ** attempt));
           continue;
@@ -123,7 +134,7 @@ export class GeminiClient {
     throw lastError ?? new VivahError("LLM_REQUEST_FAILED", "The model did not answer.");
   }
 
-  private async once<T>(model: string, req: JsonRequest<T>): Promise<{ kind: "ok"; value: T } | { kind: "retry"; error: VivahError; afterMs?: number } | { kind: "next-model"; error: VivahError } | { kind: "fail"; error: VivahError }> {
+  private async once<T>(model: string, req: JsonRequest<T>): Promise<{ kind: "ok"; value: T } | { kind: "retry"; error: VivahError; afterMs?: number } | { kind: "next-model"; error: VivahError } | { kind: "cut-off"; error: VivahError } | { kind: "fail"; error: VivahError }> {
     const body = {
       ...(req.system && { systemInstruction: { parts: [{ text: req.system }] } }),
       contents: [{ role: "user", parts: req.parts.map((p) => (typeof p === "string" ? { text: p } : { inlineData: { mimeType: p.mimeType, data: p.dataBase64 } })) }],
@@ -180,7 +191,7 @@ export class GeminiClient {
     const candidate = reply.candidates?.[0];
     const answer = (candidate?.content?.parts ?? []).map((p) => p.text ?? "").join("");
     if (!answer) return { kind: "fail", error: new VivahError("LLM_BAD_REPLY", `Gemini gave no answer${candidate?.finishReason ? ` (${candidate.finishReason})` : ""}.`) };
-    if (candidate?.finishReason === "MAX_TOKENS") return { kind: "fail", error: new VivahError("LLM_BAD_REPLY", "Gemini's answer was cut off at the output limit.") };
+    if (candidate?.finishReason === "MAX_TOKENS") return { kind: "cut-off", error: new VivahError("LLM_BAD_REPLY", "Gemini's answer was cut off at the output limit.") };
     try {
       return { kind: "ok", value: req.validate(JSON.parse(answer)) };
     } catch (err) {

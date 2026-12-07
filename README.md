@@ -32,7 +32,7 @@ VivahLens is the orchestrator, not the engine. Every judgement about pixels come
 
 | Service | What is sent | Rough cost |
 |---|---|---|
-| Rekognition | 1024 px thumbnails of every photo | ~$1 per 1,000 photos (index + search) |
+| Rekognition | 1024 px thumbnails of every photo | ~$4–5 per 1,000 photos (one index call per photo, one search per clear face) |
 | Gemini | 512 px thumbnails (culling, segments, per-frame settings, QC) | well under $1 per 1,000 photos |
 | Imagen | the **selected originals** | per photo, by your Imagen plan |
 | Adobe cloud | the **selected originals** | included in a Lightroom subscription |

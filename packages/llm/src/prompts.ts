@@ -3,8 +3,11 @@ import { HSL_COLORS, RecipeAdjustmentsSchema, type RecipeAdjustments } from "@vi
 import type { GeminiClient, ImagePart, JsonSchema } from "./gemini.js";
 
 // The judgement calls the pipeline makes, each as one schema-bound request. Thumbnails only; originals never go anywhere.
+// Whole-number fields are asked for as INTEGER: a NUMBER that happens to be whole ("10") is where the model's JSON
+// decoding has been seen to spiral into endless decimals, so only exposure (two decimal places in Lightroom) stays NUMBER.
 
 const num = (description?: string): JsonSchema => ({ type: "NUMBER", ...(description && { description }) });
+const int = (description?: string): JsonSchema => ({ type: "INTEGER", ...(description && { description }) });
 const str = (description?: string): JsonSchema => ({ type: "STRING", ...(description && { description }) });
 
 // ---------- Culling ----------
@@ -25,12 +28,14 @@ export interface FrameJudgement {
   unusable: boolean;
 }
 
+// The model scores 0–100 in whole numbers; the pipeline works in 0–1.
+const score = z.number().min(0).max(100).transform((v) => v / 100);
 const FrameJudgementSchema = z.object({
   id: z.string(),
-  sharpSubject: z.number().min(0).max(1),
-  eyesOpen: z.number().min(0).max(1),
-  expression: z.number().min(0).max(1),
-  composition: z.number().min(0).max(1),
+  sharpSubject: score,
+  eyesOpen: score,
+  expression: score,
+  composition: score,
   technicalIssue: z.string().nullable().optional(),
   unusable: z.boolean(),
 });
@@ -45,10 +50,10 @@ const JUDGE_SCHEMA: JsonSchema = {
         type: "OBJECT",
         properties: {
           id: str("The frame id exactly as given"),
-          sharpSubject: num("0 soft to 1 crisp, judged on the main subject (faces first), not the background"),
-          eyesOpen: num("0 shut to 1 open for the main people; 1 if no eyes are visible"),
-          expression: num("0 awkward (mid-blink, mid-word, grimace) to 1 flattering"),
-          composition: num("0 to 1"),
+          sharpSubject: int("0 soft to 100 crisp, judged on the main subject (faces first), not the background"),
+          eyesOpen: int("0 shut to 100 open for the main people; 100 if no eyes are visible"),
+          expression: int("0 awkward (mid-blink, mid-word, grimace) to 100 flattering"),
+          composition: int("0 to 100"),
           technicalIssue: { type: "STRING", nullable: true, description: "Short technical problem if any (motion blur, missed focus, badly under/over exposed, obstructed, accidental), else null" },
           unusable: { type: "BOOLEAN", description: "true only when the frame is clearly unusable for a paying client" },
         },
@@ -117,16 +122,16 @@ const SETTINGS_SCHEMA: JsonSchema = {
   type: "OBJECT",
   description: "Lightroom develop settings. Omit anything left at its default.",
   properties: {
-    exposure: num("stops, -5 to 5"),
-    ...Object.fromEntries(SLIDER_KEYS.map((k) => [k, num("-100 to 100")])),
-    whiteBalance: { type: "OBJECT", properties: { tempK: num("Kelvin, 2000 to 50000; omit to keep as shot"), tint: num("-150 to 150") } },
+    exposure: num("stops, -5.00 to 5.00"),
+    ...Object.fromEntries(SLIDER_KEYS.map((k) => [k, int("-100 to 100")])),
+    whiteBalance: { type: "OBJECT", properties: { tempK: int("Kelvin, 2000 to 50000; omit to keep as shot"), tint: int("-150 to 150") } },
     hsl: {
       type: "OBJECT",
-      properties: Object.fromEntries(HSL_COLORS.map((c) => [c, { type: "OBJECT", properties: { hue: num("-100 to 100"), saturation: num("-100 to 100"), luminance: num("-100 to 100") } } as JsonSchema])),
+      properties: Object.fromEntries(HSL_COLORS.map((c) => [c, { type: "OBJECT", properties: { hue: int("-100 to 100"), saturation: int("-100 to 100"), luminance: int("-100 to 100") } } as JsonSchema])),
     },
-    splitToning: { type: "OBJECT", properties: { highlightHue: num("0 to 360"), highlightSaturation: num("0 to 100"), shadowHue: num("0 to 360"), shadowSaturation: num("0 to 100"), balance: num("-100 to 100") } },
-    grain: { type: "OBJECT", properties: { amount: num("0 to 100"), size: num("0 to 100"), roughness: num("0 to 100") } },
-    vignette: { type: "OBJECT", properties: { amount: num("-100 to 100"), midpoint: num("0 to 100"), feather: num("0 to 100"), roundness: num("-100 to 100") } },
+    splitToning: { type: "OBJECT", properties: { highlightHue: int("0 to 360"), highlightSaturation: int("0 to 100"), shadowHue: int("0 to 360"), shadowSaturation: int("0 to 100"), balance: int("-100 to 100") } },
+    grain: { type: "OBJECT", properties: { amount: int("0 to 100"), size: int("0 to 100"), roughness: int("0 to 100") } },
+    vignette: { type: "OBJECT", properties: { amount: int("-100 to 100"), midpoint: int("0 to 100"), feather: int("0 to 100"), roundness: int("-100 to 100") } },
   },
 };
 
@@ -207,10 +212,10 @@ export async function proposeFrameSettings(llm: GeminiClient, args: { frame: Ima
   ];
   const schema: JsonSchema = {
     type: "OBJECT",
-    properties: { exposure: num("stops"), whiteBalance: { type: "OBJECT", properties: { tempK: num(), tint: num() } }, highlights: num(), shadows: num(), whites: num(), blacks: num(), contrast: num(), notes: str("one short line") },
+    properties: { exposure: num("stops, two decimal places"), whiteBalance: { type: "OBJECT", properties: { tempK: int("Kelvin"), tint: int() } }, highlights: int(), shadows: int(), whites: int(), blacks: int(), contrast: int(), notes: str("one short line") },
     required: ["exposure", "whiteBalance"],
   };
-  const reply = await llm.json({ parts, schema, validate: (v) => (v && typeof v === "object" ? (v as Record<string, unknown>) : {}), maxOutputTokens: 512 });
+  const reply = await llm.json({ parts, schema, validate: (v) => (v && typeof v === "object" ? (v as Record<string, unknown>) : {}), maxOutputTokens: 1024 });
   const picked = sanitizeAdjustments(Object.fromEntries(Object.entries(reply).filter(([k]) => (FRAME_KEYS as readonly string[]).includes(k) || k === "whiteBalance")));
   return RecipeAdjustmentsSchema.parse({ ...args.base, ...picked });
 }
@@ -232,9 +237,9 @@ export async function qualityVerdict(llm: GeminiClient, args: { after: ImagePart
   const parts: (string | ImagePart)[] = ["Reference photos in the intended finished style:", ...args.references, "A photo that was just finished to match them:", args.after, "Score how well it matches the references' look (0 to 100) and list any problems a retoucher should fix. Flag retouch when skin, exposure or colour needs a human hand; an ordinary good frame needs none."];
   const schema: JsonSchema = {
     type: "OBJECT",
-    properties: { styleMatch: num("0 to 100"), issues: { type: "ARRAY", items: { type: "STRING", enum: [...QC_ISSUES] } }, retouch: { type: "BOOLEAN" }, note: str("one short line") },
+    properties: { styleMatch: int("0 to 100"), issues: { type: "ARRAY", items: { type: "STRING", enum: [...QC_ISSUES] } }, retouch: { type: "BOOLEAN" }, note: str("one short line") },
     required: ["styleMatch", "issues", "retouch"],
   };
-  const reply = await llm.json({ parts, schema, validate: (v) => z.object({ styleMatch: z.number(), issues: z.array(z.string()), retouch: z.boolean(), note: z.string().optional() }).parse(v), maxOutputTokens: 256 });
+  const reply = await llm.json({ parts, schema, validate: (v) => z.object({ styleMatch: z.number(), issues: z.array(z.string()), retouch: z.boolean(), note: z.string().optional() }).parse(v), maxOutputTokens: 1024 });
   return { styleMatch: Math.round(clamp(reply.styleMatch, 0, 100)), issues: reply.issues.filter((i) => (QC_ISSUES as readonly string[]).includes(i)), retouch: reply.retouch, ...(reply.note && { note: reply.note }) };
 }

@@ -5,7 +5,7 @@ import { judgeFrames, labelSegments, proposeFrameSettings, proposeStyle, quality
 type Sent = { model: string; body: { contents: { parts: unknown[] }[]; generationConfig: Record<string, unknown> } };
 
 /** A fake Gemini: records requests and answers from a script; `answer` becomes the JSON text of the reply. */
-function fakeGemini(script: (sent: Sent, n: number) => { status?: number; answer?: unknown; error?: { message: string; status?: string }; headers?: Record<string, string> }) {
+function fakeGemini(script: (sent: Sent, n: number) => { status?: number; answer?: unknown; finish?: string; error?: { message: string; status?: string }; headers?: Record<string, string> }) {
   const sent: Sent[] = [];
   const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
     const model = /models\/([^:]+):generateContent/.exec(String(url))![1]!;
@@ -13,8 +13,8 @@ function fakeGemini(script: (sent: Sent, n: number) => { status?: number; answer
     sent.push(s);
     const reply = script(s, sent.length);
     if (reply.error) return new Response(JSON.stringify({ error: { code: reply.status ?? 400, ...reply.error } }), { status: reply.status ?? 400, headers: reply.headers });
-    const text = JSON.stringify(reply.answer);
-    return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 1200, candidatesTokenCount: 40, promptTokensDetails: [{ modality: "IMAGE", tokenCount: 1107 }] } }), { status: 200 });
+    const text = typeof reply.answer === "string" ? reply.answer : JSON.stringify(reply.answer);
+    return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] }, finishReason: reply.finish ?? "STOP" }], usageMetadata: { promptTokenCount: 1200, candidatesTokenCount: 40, promptTokensDetails: [{ modality: "IMAGE", tokenCount: 1107 }] } }), { status: 200 });
   }) as typeof fetch;
   return { fetchImpl, sent };
 }
@@ -61,16 +61,30 @@ describe("GeminiClient", () => {
     const c = client(fakeGemini(() => ({ answer: { frames: "nope" } })).fetchImpl);
     await expect(judgeFrames(c, { eventType: "wedding", frames: [{ id: "p1", image: img() }], groups: [] })).rejects.toThrow(/did not fit/);
   });
+
+  it("breaks a runaway answer by retrying once with some temperature, then gives up", async () => {
+    const runaway = '{"ok": 10.000000000000002E-15000000000000000000000';
+    const { fetchImpl, sent } = fakeGemini((_s, n) => (n === 1 ? { answer: runaway, finish: "MAX_TOKENS" } : { answer: { ok: true } }));
+    const c = client(fetchImpl);
+    await c.check();
+    expect(sent).toHaveLength(2);
+    expect(sent[0]!.body.generationConfig).toMatchObject({ temperature: 0, maxOutputTokens: 256 });
+    expect(sent[1]!.body.generationConfig).toMatchObject({ temperature: 0.5, maxOutputTokens: 512 });
+
+    const stuck = fakeGemini(() => ({ answer: runaway, finish: "MAX_TOKENS" }));
+    await expect(client(stuck.fetchImpl).check()).rejects.toThrow(/cut off/);
+    expect(stuck.sent).toHaveLength(2);
+  });
 });
 
 describe("prompts", () => {
-  it("judgeFrames labels every frame, lists the groups and keeps only answers about frames it asked for", async () => {
+  it("judgeFrames asks for whole-number scores, labels every frame, lists the groups and keeps only answers about frames it asked for", async () => {
     const { fetchImpl, sent } = fakeGemini(() => ({
       answer: {
         frames: [
-          { id: "p1", sharpSubject: 0.9, eyesOpen: 1, expression: 0.8, composition: 0.7, technicalIssue: null, unusable: false },
-          { id: "p2", sharpSubject: 0.2, eyesOpen: 0.1, expression: 0.3, composition: 0.7, technicalIssue: "motion blur", unusable: true },
-          { id: "p9", sharpSubject: 1, eyesOpen: 1, expression: 1, composition: 1, unusable: false },
+          { id: "p1", sharpSubject: 90, eyesOpen: 100, expression: 80, composition: 70, technicalIssue: null, unusable: false },
+          { id: "p2", sharpSubject: 20, eyesOpen: 10, expression: 30, composition: 70, technicalIssue: "motion blur", unusable: true },
+          { id: "p9", sharpSubject: 100, eyesOpen: 100, expression: 100, composition: 100, unusable: false },
         ],
         keep: [{ group: "g1", frame: "p1" }, { group: "g1", frame: "p9" }, { group: "zz", frame: "p1" }],
       },
@@ -79,9 +93,11 @@ describe("prompts", () => {
     const parts = sent[0]!.body.contents[0]!.parts as ({ text?: string } | { inlineData?: unknown })[];
     expect(parts.filter((p) => "inlineData" in p)).toHaveLength(2);
     expect(parts.map((p) => ("text" in p ? p.text : "")).join("\n")).toMatch(/Group g1: p1, p2/);
+    const schema = sent[0]!.body.generationConfig.responseSchema as { properties: { frames: { items: { properties: Record<string, { type: string }> } } } };
+    expect(schema.properties.frames.items.properties.sharpSubject.type).toBe("INTEGER");
     expect(out.frames.map((f) => f.id)).toEqual(["p1", "p2"]);
-    expect(out.frames[0]).not.toHaveProperty("technicalIssue");
-    expect(out.frames[1]).toMatchObject({ technicalIssue: "motion blur", unusable: true });
+    expect(out.frames[0]).toEqual({ id: "p1", sharpSubject: 0.9, eyesOpen: 1, expression: 0.8, composition: 0.7, unusable: false });
+    expect(out.frames[1]).toMatchObject({ sharpSubject: 0.2, technicalIssue: "motion blur", unusable: true });
     expect([...out.keep]).toEqual([["g1", "p1"]]);
   });
 

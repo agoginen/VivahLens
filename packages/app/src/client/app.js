@@ -177,7 +177,7 @@ function drawSteps() {
   const limit = maxStep();
   $("steps").replaceChildren(
     ...STEPS.map((name, i) =>
-      h("button", { type: "button", class: i + 1 < step ? "done" : "", "aria-current": i + 1 === step ? "step" : undefined, disabled: i + 1 > limit, onclick: () => go(i + 1) }, h("span", { class: "n" }, String(i + 1)), name),
+      h("button", { type: "button", class: i + 1 < step ? "done" : "", "aria-current": i + 1 === step ? "step" : undefined, disabled: i + 1 > limit, title: name, onclick: () => go(i + 1) }, h("span", { class: "n" }, String(i + 1)), h("span", { class: "label" }, name)),
     ),
   );
 }
