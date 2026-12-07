@@ -45,8 +45,17 @@ let photos = [];
 let imagenProfiles;
 let step = 1;
 let stepChosen = false;
+const EVENT_TYPES = [
+  ["wedding", "Wedding"],
+  ["engagement", "Engagement / pre-wedding"],
+  ["reception", "Reception"],
+  ["anniversary", "Anniversary"],
+  ["birthday", "Birthday"],
+  ["corporate", "Corporate event"],
+  ["other", "Other"],
+];
 /** The step-1 form, kept between redraws. */
-const form = { eventType: "wedding", input: "", output: "", outputTouched: false };
+const form = { eventType: "wedding", input: "", output: "", outputTouched: false, parts: "" };
 const styleForm = { folder: "", name: "My style" };
 const view = { mode: "after", filter: "all", select: false, /** @type {Set<string>} */ selected: new Set(), showCut: false };
 let lastPhotosKey = "";
@@ -193,7 +202,43 @@ function servicePill(/** @type {string} */ id, /** @type {string} */ label, /** 
 }
 
 function drawTools() {
-  $("tools").replaceChildren(...SERVICES.map(([id, label, what]) => servicePill(id, label, what)), h("button", { type: "button", class: "pill", title: "Run the service checks again", onclick: () => call("/api/services/check") }, "↻"));
+  $("tools").replaceChildren(
+    ...SERVICES.map(([id, label, what]) => servicePill(id, label, what)),
+    h("button", { type: "button", class: "pill", title: "Run the service checks again", onclick: () => call("/api/services/check") }, "↻"),
+    h("button", { type: "button", class: "pill", title: "Service keys and settings", onclick: openSettings }, "⚙ Keys"),
+  );
+}
+
+/** The service keys, entered here instead of a .env file. Values are never shown back; the page only knows which are set. */
+function openSettings() {
+  const dialog = /** @type {HTMLDialogElement} */ ($("detail"));
+  /** @type {Record<string, string>} */
+  const entered = {};
+  const fields = /** @type {{ name: string, label: string, secret: boolean, hint: string }[]} */ (state.keyFields ?? []);
+  const where = state.settings.keys ?? {};
+  const save = async () => {
+    if (!Object.keys(entered).length) { dialog.close(); return; }
+    status("Saving keys and checking the services…");
+    const res = await call("/api/settings/keys", [{ keys: entered }]);
+    if (res) { status("Keys saved; the header shows what each service says."); dialog.close(); }
+  };
+  dialog.replaceChildren(
+    h("div", { class: "head" }, h("div", {}, h("h3", {}, "Service keys"), h("span", { class: "hint" }, "Stored in your VivahLens settings file on this computer, used only to call the services. A key set in .env or the environment wins over one entered here.")), h("div", { class: "row" }, h("button", { type: "button", class: "primary", onclick: save }, "Save and check"), h("button", { type: "button", onclick: () => dialog.close() }, "Close"))),
+    h(
+      "div",
+      { class: "keys" },
+      fields.map((f) =>
+        h(
+          "div",
+          { class: "field" },
+          h("label", {}, f.label, " ", h("span", { class: "hint" }, where[f.name] === "env" ? "(set in .env — overrides this)" : where[f.name] === "settings" ? "(set here)" : "(not set)")),
+          h("input", { type: f.secret ? "password" : "text", placeholder: where[f.name] === "none" ? "" : "•••••••• (leave blank to keep; type to replace; a space clears)", spellcheck: "false", autocomplete: "off", oninput: (/** @type {Event} */ e) => { entered[f.name] = /** @type {HTMLInputElement} */ (e.target).value; } }),
+          f.hint ? h("p", { class: "hint" }, f.hint) : null,
+        ),
+      ),
+    ),
+  );
+  dialog.showModal();
 }
 
 function drawFoot() {
@@ -250,7 +295,8 @@ function drawStep1() {
     { class: "card" },
     h("h2", {}, "Upload dump"),
     h("p", { class: "lead" }, "Point VivahLens at the full card dump: RAW or JPEG, every camera, no pre-sorting. Sub-folders are read too."),
-    h("div", { class: "field" }, h("label", {}, "Event type"), h("div", { class: "choices" }, ["wedding", "birthday"].map((t) => h("button", { type: "button", "aria-pressed": String(form.eventType === t), disabled: scanning, onclick: () => { form.eventType = t; draw(); } }, t === "wedding" ? "Wedding" : "Birthday")))),
+    h("div", { class: "field" }, h("label", {}, "Event type"), h("select", { disabled: scanning, onchange: (/** @type {Event} */ e) => { form.eventType = /** @type {HTMLSelectElement} */ (e.target).value; draw(); } }, EVENT_TYPES.map(([id, label]) => h("option", { value: id, selected: form.eventType === id }, label)))),
+    form.eventType === "other" ? h("div", { class: "field" }, h("label", {}, "Parts of the day (comma-separated, optional)"), h("input", { type: "text", value: form.parts, placeholder: "Arrivals, Ceremony, Speeches, Dance", oninput: (/** @type {Event} */ e) => { form.parts = /** @type {HTMLInputElement} */ (e.target).value; } }), h("p", { class: "hint" }, "The model names the parts of the day with these; Details is always one of them.")) : null,
     folderField({ label: "Dump folder", id: "input-folder", value: form.input, hint: "The folder with all the photos from the event.", onChange: (v) => { form.input = v; if (!form.outputTouched) form.output = defaultOutput(v); syncStep1(); } }),
     folderField({ label: "Deliver to", id: "output-folder", value: form.output, hint: "Edited photos, the gallery and the job's own files go here. Made for you if it does not exist.", canCreate: true, onChange: (v) => { form.output = v; form.outputTouched = true; } }),
     h("div", { class: form.input ? "drop ready" : "drop", id: "drop" }, h("strong", {}, form.input ? form.input : "No folder chosen yet"), form.input ? "Ready to read. Nothing is copied or changed in this folder." : "Choose the dump folder above."),
@@ -301,7 +347,8 @@ function syncStep1() {
 
 async function readDump() {
   stepChosen = false;
-  await call("/api/job", [{ eventType: form.eventType, input: form.input, ...(form.output && { output: form.output }) }]);
+  const parts = form.eventType === "other" ? [...new Set([...form.parts.split(",").map((s) => s.trim()).filter(Boolean), "Details"])] : undefined;
+  await call("/api/job", [{ eventType: form.eventType, input: form.input, ...(form.output && { output: form.output }), ...(parts && parts.length > 1 && { parts }) }]);
 }
 
 async function rescanFailed() {
@@ -521,7 +568,7 @@ function savePeople(now = false) {
 // ---------- Step 3: style ----------
 
 /** What the references said about the photographer's Lightroom, and what it means for the sidecars. */
-function lightroomHabits(/** @type {{cameraProfile?: string, processVersion?: string, lensCorrections?: boolean, asShot?: Record<string, {tempK: number, tint: number, frames: number}>}} */ lr) {
+function lightroomHabits(/** @type {{cameraProfile?: string, processVersion?: string, lensCorrections?: boolean, asShot?: Record<string, {tempK: number, tint: number, frames: number}>, crop?: {share: number, ratio: number, name: string}, masks?: {share: number, names: string[]}}} */ lr) {
   const items = [];
   if (lr.cameraProfile) items.push(`${lr.cameraProfile} camera profile`);
   if (lr.processVersion) items.push(`process version ${lr.processVersion}`);
@@ -530,7 +577,9 @@ function lightroomHabits(/** @type {{cameraProfile?: string, processVersion?: st
   const wb = anchors.length
     ? `White balance: your edits leave it As Shot, and Lightroom reads ${anchors.map(([camera, a]) => `${camera} as ${a.tempK} K / tint ${a.tint > 0 ? "+" : ""}${a.tint}`).join(", ")}; so when a frame from that camera needs a warmer or cooler balance, the sidecar can say exactly how much.`
     : "White balance: sidecars keep the camera's own (As Shot). A frame that would need a different balance is noted for a nudge by hand, since only Lightroom knows the camera's balance in Kelvin.";
-  return h("p", { class: "hint" }, `Written into every sidecar from your Lightroom: ${items.join(", ") || "nothing beyond the sliders"}. ${wb}`);
+  const crop = lr.crop && lr.crop.share > 0 ? ` You crop ${Math.round(lr.crop.share * 100)}% of frames, to ${lr.crop.name}: step 4 can propose crops in that ratio.` : "";
+  const masks = lr.masks && lr.masks.share > 0 ? ` Mask-based retouching (${lr.masks.names.join(", ")}) appears on ${Math.round(lr.masks.share * 100)}% of your edits; that stays hand work in Lightroom — use Flag for retouch and the retouch list.` : "";
+  return h("p", { class: "hint" }, `Written into every sidecar from your Lightroom: ${items.join(", ") || "nothing beyond the sliders"}. ${wb}${crop}${masks}`);
 }
 
 function drawStep3() {

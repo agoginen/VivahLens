@@ -294,6 +294,9 @@ export function readLightroomSetup(xmp: string): ReferenceLightroom | undefined 
     ...(flag("LensProfileEnable") !== undefined && { lensProfile: flag("LensProfileEnable") }),
     ...(s.HasCrop !== undefined && { cropped: s.HasCrop === "True" }),
   };
+  // Mask-based corrections live in child elements, not attributes: their names say what kind of retouching was done.
+  const masks = [...xmp.matchAll(/crs:CorrectionName="([^"]*)"/g)].map((m) => m[1]!).filter(Boolean);
+  if (masks.length) setup.masks = masks;
   return Object.keys(setup).length ? setup : undefined;
 }
 

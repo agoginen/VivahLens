@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { suggestClockOffsets, type ClockFrame } from "../culling/clocks.js";
 import { clusterMatches, type FaceObservation } from "./cluster.js";
-import { defaultRole, frameLevel, selectForLevel, suggestRoles } from "./vip.js";
+import { defaultRole, EVENT_PARTS, EVENT_ROLES, EVENT_TYPES, frameLevel, selectForLevel, suggestRoles } from "./vip.js";
 
 const face = (faceId: string, photoId: string, extra: Partial<FaceObservation> = {}): FaceObservation => ({ faceId, photoId, box: [0.1, 0.1, 0.2, 0.3], confidence: 99, ...extra });
 
@@ -83,6 +83,16 @@ describe("VIP rules", () => {
     expect(birthday.get("star")).toEqual({ label: "Birthday person", level: "L1" });
     expect(birthday.get("sib")).toEqual({ label: "Child", level: "L3" });
     expect(birthday.get("mum")).toEqual({ label: "Mother", level: "L2" });
+
+    // Every event type has roles and parts; corporate events have a host and attendees, anniversaries a wife and husband.
+    for (const { id } of EVENT_TYPES) {
+      expect(EVENT_ROLES[id].length).toBeGreaterThan(0);
+      expect(EVENT_PARTS[id]).toContain("Details");
+    }
+    const corporate = suggestRoles("corporate", [{ id: "a", count: 30 }, { id: "b", count: 10 }, { id: "c", count: 9 }, { id: "d", count: 8 }, { id: "e", count: 2 }]);
+    expect([corporate.get("a"), corporate.get("b"), corporate.get("e")]).toEqual([{ label: "Host", level: "L1" }, { label: "Key person", level: "L2" }, { label: "Attendee", level: "L3" }]);
+    const anniversary = suggestRoles("anniversary", [{ id: "w", count: 20, age: 62, gender: "female" }, { id: "h", count: 18, age: 65, gender: "male" }, { id: "s", count: 9, age: 35, gender: "male" }, { id: "g", count: 5, age: 6 }]);
+    expect([anniversary.get("w")!.label, anniversary.get("h")!.label, anniversary.get("s")!.label, anniversary.get("g")!.label]).toEqual(["Wife", "Husband", "Son or daughter", "Grandchild"]);
   });
 });
 

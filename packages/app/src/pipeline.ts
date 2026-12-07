@@ -850,7 +850,7 @@ export class Pipeline {
           }),
         );
         if (signal.aborted) stopped();
-        const labels = await labelSegments(llm, { eventType: job.eventType, labels: EVENT_PARTS[job.eventType], segments: samples });
+        const labels = await labelSegments(llm, { eventType: job.eventType, labels: job.parts?.length ? job.parts : EVENT_PARTS[job.eventType], segments: samples });
         for (const s of job.segments) {
           const label = labels.get(s.index);
           if (label && label !== "Other") s.label = `${label} · ${hhmm(s.from)}–${hhmm(s.to)}`;
@@ -1144,7 +1144,7 @@ export class Pipeline {
         if (u.stage === "export" && u.done === 1) log(job, "Imagen: exporting finished JPEGs…");
       };
       await imagen.upload(uuid, files, onProgress, signal);
-      const xmps = await imagen.edit(uuid, { profileKey, photographyType: job.eventType === "wedding" ? "WEDDING" : "EVENTS", ...imagenEditOptions(job) }, onProgress, signal);
+      const xmps = await imagen.edit(uuid, { profileKey, photographyType: ["wedding", "engagement", "reception", "anniversary"].includes(job.eventType) ? "WEDDING" : "EVENTS", ...imagenEditOptions(job) }, onProgress, signal);
       await fs.mkdir(forLightroomDir(job.output), { recursive: true });
       for (const [name, xmp] of xmps) await fs.writeFile(path.join(forLightroomDir(job.output), path.basename(name)), xmp);
       const exported = await imagen.export(uuid, editedDir(job.output), onProgress, signal);
@@ -1225,6 +1225,25 @@ export class Pipeline {
   /** Brings the client gallery in line with what is delivered: approved, not flagged. Cheap when nothing changed. */
   private async refreshGallery(): Promise<void> {
     await writeGallery(this.job, { pool: this.deps.pool, options: await this.deps.gallery?.() });
+    await this.writeRetouchList();
+  }
+
+  /** `retouch-list.txt` in the output: every flagged frame with its note and quality findings, for a retoucher. */
+  private async writeRetouchList(): Promise<void> {
+    const job = this.job;
+    const flagged = job.photos.filter((p) => p.retouch && (p.state === "edited" || p.state === "awaiting-export"));
+    const file = path.join(job.output, "retouch-list.txt");
+    if (flagged.length === 0) {
+      await fs.rm(file, { force: true });
+      return;
+    }
+    const lines = [
+      `Retouch list — ${flagged.length} photo(s) · ${new Date().toLocaleString()}`,
+      `Finished files are in ${editedDir(job.output)}; originals in ${job.input}.`,
+      "",
+      ...flagged.map((p) => `${p.edited ? path.basename(p.edited.file) : p.name}\t${p.name}\t${[p.retouchNote, ...(p.qc?.flags ?? [])].filter(Boolean).join("; ") || "flagged"}`),
+    ];
+    await fs.writeFile(file, lines.join("\n") + "\n");
   }
 
   /** The gallery settings changed: every copy is made again with them. */

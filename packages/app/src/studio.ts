@@ -20,6 +20,38 @@ export interface Settings {
   recentJobs?: { output: string; input: string; eventType: string; openedAt: number }[];
   /** The client gallery: studio name, watermark, web size. */
   gallery?: { studioName?: string; watermark?: { file: string; position?: "bottom-right" | "bottom-left" | "top-right" | "top-left" | "center"; opacity?: number }; webEdgePx?: number; fullSizeLinks?: boolean };
+  /** Service keys entered on the settings page (`AWS_ACCESS_KEY_ID`…). `.env` and the process environment win when set. */
+  keys?: Record<string, string>;
+}
+
+/** The environment variables the settings page can hold, with what each is for. */
+export const KEY_FIELDS: readonly { name: string; label: string; secret: boolean; hint: string }[] = [
+  { name: "AWS_ACCESS_KEY_ID", label: "AWS access key id", secret: false, hint: "An IAM user with AmazonRekognitionFullAccess." },
+  { name: "AWS_SECRET_ACCESS_KEY", label: "AWS secret access key", secret: true, hint: "" },
+  { name: "AWS_REGION", label: "AWS region", secret: false, hint: "For example ap-south-1 or us-east-1." },
+  { name: "GEMINI_API_KEY", label: "Gemini API key", secret: true, hint: "From Google AI Studio." },
+  { name: "IMAGEN_API_KEY", label: "Imagen API key", secret: true, hint: "An Imagen AI account with API access." },
+  { name: "ADOBE_CLIENT_ID", label: "Adobe client id", secret: false, hint: "A Developer Console project with the Lightroom Services API." },
+  { name: "ADOBE_CLIENT_SECRET", label: "Adobe client secret", secret: true, hint: "Only for a Web App credential." },
+  { name: "HTTPS_PROXY", label: "HTTPS proxy", secret: false, hint: "Only on a network that needs one, e.g. http://proxy.example.com:912." },
+];
+
+/** The environment the services are built from: the settings page's keys, with anything set in `.env` or the process winning. */
+export function envWithKeys(env: NodeJS.ProcessEnv, keys: Record<string, string> | undefined): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...env };
+  for (const { name } of KEY_FIELDS) {
+    const fromSettings = keys?.[name]?.trim();
+    if (fromSettings && !env[name]?.trim()) out[name] = fromSettings;
+  }
+  return out;
+}
+
+/** The settings as the page may see them: which keys are set, never their values. */
+export function settingsView(settings: Settings, env: NodeJS.ProcessEnv): Omit<Settings, "keys"> & { keys: Record<string, "settings" | "env" | "none"> } {
+  const { keys, ...rest } = settings;
+  const view: Record<string, "settings" | "env" | "none"> = {};
+  for (const { name } of KEY_FIELDS) view[name] = env[name]?.trim() ? "env" : keys?.[name]?.trim() ? "settings" : "none";
+  return { ...rest, keys: view };
 }
 
 export interface SavedStyle {

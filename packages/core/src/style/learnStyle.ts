@@ -17,6 +17,8 @@ export interface ReferenceLightroom {
   /** The export is cropped; `aspect` is its short side over its long side (the crop's ratio, since an export is the cropped picture). */
   cropped?: boolean;
   aspect?: number;
+  /** Names of the mask-based corrections in the export ("Person 1 - Clothes", "Mask 1"), when there are any. */
+  masks?: string[];
   /** The camera that took the reference (see `cameraKey`), so as-shot readings are kept per camera. */
   camera?: string;
 }
@@ -100,6 +102,12 @@ export function lightroomHabits(references: readonly Reference[]): LightroomHabi
     } else {
       habits.crop = { share: 0, ratio: 1, name: "none" };
     }
+  }
+  // Local, mask-based corrections cannot travel in a sidecar (they are drawn on each frame); knowing how often they appear says what stays hand work.
+  const withMasks = setups.filter((s) => s.masks && s.masks.length > 0);
+  if (withMasks.length) {
+    const names = [...new Set(withMasks.flatMap((s) => s.masks!.map((m) => m.replace(/\s*\d+\s*/g, " ").trim())))].slice(0, 6);
+    habits.masks = { share: Math.round((withMasks.length / setups.length) * 100) / 100, names };
   }
   return Object.keys(habits).length ? habits : undefined;
 }

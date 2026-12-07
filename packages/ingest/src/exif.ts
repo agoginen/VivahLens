@@ -133,6 +133,43 @@ function fromTiff(t: Tiff): ExifInfo {
   return defined(info);
 }
 
+/**
+ * Where a TIFF-based RAW (CR2, NEF, ARW, DNG, RW2, ORF) says its JPEG previews are: `JPEGInterchangeFormat`/`Length`
+ * pairs and JPEG-compressed strips, in IFD0, its sub-IFDs and IFD1. Offsets are absolute in the file. Largest first.
+ */
+export function tiffJpegPointers(file: Uint8Array): { offset: number; length: number }[] {
+  const t = Tiff.open(file, 0);
+  if (!t) return [];
+  const out: { offset: number; length: number }[] = [];
+  const seen = new Set<number>();
+  const visit = (ifd: number, depth: number): void => {
+    if (depth > 8 || seen.has(ifd) || ifd < 8 || ifd >= file.length) return;
+    seen.add(ifd);
+    const e = t.entries(ifd);
+    const jpegOffset = t.number(e.get(0x0201));
+    const jpegLength = t.number(e.get(0x0202));
+    if (jpegOffset !== undefined && jpegLength !== undefined && jpegLength > 0) out.push({ offset: t.abs(jpegOffset), length: jpegLength });
+    const compression = t.number(e.get(0x0103));
+    const strips = e.get(0x0111);
+    const counts = e.get(0x0117);
+    if ((compression === 6 || compression === 7) && strips?.count === 1 && counts?.count === 1) {
+      const offset = t.number(strips);
+      const length = t.number(counts);
+      if (offset !== undefined && length !== undefined && length > 0) out.push({ offset: t.abs(offset), length });
+    }
+    const sub = e.get(0x014a);
+    if (sub && (sub.type === 4 || sub.type === 13)) for (let i = 0; i < Math.min(sub.count, 8); i++) {
+      const p = t.u32(sub.valueAt + i * 4);
+      if (p !== undefined) visit(t.abs(p), depth + 1);
+    }
+    const next = t.u32(ifd + 2 + (t.u16(ifd) ?? 0) * 12);
+    if (next) visit(t.abs(next), depth + 1);
+  };
+  const first = t.firstIfd();
+  if (first !== undefined) visit(first, 0);
+  return out.sort((a, b) => b.length - a.length);
+}
+
 const u32be = (b: Uint8Array, o: number): number => ((b[o]! << 24) >>> 0) + (b[o + 1]! << 16) + (b[o + 2]! << 8) + b[o + 3]!;
 const ascii = (b: Uint8Array, o: number, n: number): string => String.fromCharCode(...b.subarray(o, o + n));
 
@@ -155,7 +192,62 @@ function* boxes(b: Uint8Array, start: number, end: number): Generator<{ type: st
 }
 
 const CANON_UUID = [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48];
+/** The `uuid` box that holds a CR3's `PRVW` preview (a 1620 px JPEG). */
+const CR3_PREVIEW_UUID = [0xea, 0xf4, 0x2b, 0x5e, 0x1c, 0x98, 0x4b, 0x88, 0xb9, 0xfb, 0xb7, 0xdc, 0x40, 0x6e, 0x4d, 0x16];
 const isCr3 = (b: Uint8Array): boolean => b.length > 12 && ascii(b, 4, 4) === "ftyp" && ascii(b, 8, 4) === "crx ";
+
+/** Where a CR3 keeps its JPEG pictures: the `PRVW` preview, and the full-size JPEG track (the first track's first chunk). */
+export function cr3JpegPointers(head: Uint8Array): { offset: number; length: number }[] {
+  if (!isCr3(head)) return [];
+  const out: { offset: number; length: number }[] = [];
+  for (const top of boxes(head, 0, head.length)) {
+    if (top.type === "uuid" && CR3_PREVIEW_UUID.every((v, k) => head[top.body + k] === v)) {
+      // After the uuid: 8 bytes, then the PRVW box: size, 'PRVW', 4 unknown, 2 unknown, width, height, 2 unknown, JPEG size, JPEG.
+      for (const inner of boxes(head, top.body + 16 + 8, top.end)) {
+        if (inner.type !== "PRVW" || inner.body + 16 > head.length) continue;
+        const length = u32be(head, inner.body + 12);
+        if (length > 0) out.push({ offset: inner.body + 16, length });
+      }
+    }
+    if (top.type === "moov") {
+      for (const trak of boxes(head, top.body, top.end)) {
+        if (trak.type !== "trak") continue;
+        const stbl = find(head, trak, ["mdia", "minf", "stbl"]);
+        if (!stbl) continue;
+        let offset: number | undefined;
+        let length: number | undefined;
+        for (const b of boxes(head, stbl.body, stbl.end)) {
+          if (b.type === "stco" && b.body + 12 <= head.length) offset = u32be(head, b.body + 8);
+          if (b.type === "co64" && b.body + 16 <= head.length) offset = u32be(head, b.body + 8) * 2 ** 32 + u32be(head, b.body + 12);
+          if (b.type === "stsz" && b.body + 8 <= head.length) {
+            const fixed = u32be(head, b.body + 4);
+            length = fixed || (b.body + 16 <= head.length ? u32be(head, b.body + 12) : undefined);
+          }
+        }
+        if (offset !== undefined && length) out.push({ offset, length });
+        break; // the first track is the full-size JPEG
+      }
+    }
+  }
+  return out;
+}
+
+/** The box at the end of a path of nested box types, when every step exists. */
+function find(b: Uint8Array, within: { body: number; end: number }, types: string[]): { body: number; end: number } | undefined {
+  let current = within;
+  for (const type of types) {
+    let next: { body: number; end: number } | undefined;
+    for (const box of boxes(b, current.body, current.end)) {
+      if (box.type === type) {
+        next = box;
+        break;
+      }
+    }
+    if (!next) return undefined;
+    current = next;
+  }
+  return current;
+}
 
 /**
  * EXIF from a Canon CR3: inside `moov`, Canon's `uuid` box holds `CMT1` (a TIFF whose first IFD is IFD0) and `CMT2`

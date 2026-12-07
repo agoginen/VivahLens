@@ -1,4 +1,14 @@
-export type EventType = "wedding" | "birthday";
+export type EventType = "wedding" | "engagement" | "reception" | "anniversary" | "birthday" | "corporate" | "other";
+
+export const EVENT_TYPES: readonly { id: EventType; label: string }[] = [
+  { id: "wedding", label: "Wedding" },
+  { id: "engagement", label: "Engagement / pre-wedding" },
+  { id: "reception", label: "Reception" },
+  { id: "anniversary", label: "Anniversary" },
+  { id: "birthday", label: "Birthday" },
+  { id: "corporate", label: "Corporate event" },
+  { id: "other", label: "Other" },
+];
 
 /** How much a person matters to the album. */
 export type VipLevel = "L1" | "L2" | "L3" | "guest";
@@ -25,6 +35,26 @@ export const EVENT_ROLES: Record<EventType, { label: string; level: VipLevel }[]
     { label: "Cousins", level: "L3" },
     { label: "Close friends", level: "L3" },
   ],
+  engagement: [
+    { label: "Bride-to-be", level: "L1" },
+    { label: "Groom-to-be", level: "L1" },
+    { label: "Family", level: "L2" },
+    { label: "Close friends", level: "L3" },
+  ],
+  reception: [
+    { label: "Bride", level: "L1" },
+    { label: "Groom", level: "L1" },
+    { label: "Parents", level: "L2" },
+    { label: "Family", level: "L2" },
+    { label: "Close friends", level: "L3" },
+  ],
+  anniversary: [
+    { label: "Wife", level: "L1" },
+    { label: "Husband", level: "L1" },
+    { label: "Children", level: "L2" },
+    { label: "Grandchildren", level: "L2" },
+    { label: "Close friends", level: "L3" },
+  ],
   birthday: [
     { label: "Birthday person", level: "L1" },
     { label: "Mother", level: "L2" },
@@ -33,12 +63,28 @@ export const EVENT_ROLES: Record<EventType, { label: string; level: VipLevel }[]
     { label: "Grandparents", level: "L2" },
     { label: "Close friends", level: "L3" },
   ],
+  corporate: [
+    { label: "Host", level: "L1" },
+    { label: "Speaker", level: "L2" },
+    { label: "Organisers", level: "L2" },
+    { label: "Attendees", level: "L3" },
+  ],
+  other: [
+    { label: "Main person", level: "L1" },
+    { label: "Family", level: "L2" },
+    { label: "Friends", level: "L3" },
+  ],
 };
 
 /** The parts of the day an event usually has, for labelling the timeline. */
 export const EVENT_PARTS: Record<EventType, string[]> = {
   wedding: ["Haldi", "Mehendi", "Sangeet", "Baraat", "Pheras", "Reception", "Portraits", "Details"],
+  engagement: ["Getting ready", "Ring ceremony", "Portraits", "Celebration", "Details"],
+  reception: ["Arrivals", "Entrance", "Speeches", "Cake", "Dance", "Portraits", "Details"],
+  anniversary: ["Arrivals", "Portraits", "Speeches", "Cake", "Dance", "Details"],
   birthday: ["Arrivals", "Cake", "Games", "Portraits", "Details"],
+  corporate: ["Registration", "Keynote", "Sessions", "Networking", "Awards", "Portraits", "Details"],
+  other: ["Arrivals", "Main event", "Portraits", "Details"],
 };
 
 /** The default name and level for the n-th most photographed person (0-based) at an event. */
@@ -85,10 +131,19 @@ export function suggestRoles(event: EventType, people: readonly PersonFacts[]): 
     return out;
   }
 
-  // Weddings and the rest: a couple first.
+  if (event === "corporate" || event === "other") {
+    // No couple and no family tree to guess at: the most photographed person leads, the next few matter, the rest attend.
+    const [lead, ...rest] = byCount;
+    if (lead) out.set(lead.id, { label: event === "corporate" ? "Host" : "Main person", level: "L1" });
+    rest.forEach((p, i) => out.set(p.id, { label: event === "corporate" ? (i < 3 ? "Key person" : "Attendee") : child(p) ? "Child" : "Family or friend", level: i < 3 ? "L2" : "L3" }));
+    return out;
+  }
+
+  // Weddings, engagements, receptions, anniversaries: a couple first.
+  const coupleLabels = event === "anniversary" ? { female: "Wife", male: "Husband" } : event === "engagement" ? { female: "Bride-to-be", male: "Groom-to-be" } : { female: "Bride", male: "Groom" };
   const couple = byCount.filter(adult).slice(0, 2);
   if (couple.length === 2 && couple[0]!.gender && couple[1]!.gender && couple[0]!.gender !== couple[1]!.gender) {
-    for (const p of couple) out.set(p.id, { label: p.gender === "female" ? "Bride" : "Groom", level: "L1" });
+    for (const p of couple) out.set(p.id, { label: coupleLabels[p.gender!], level: "L1" });
   } else {
     couple.forEach((p, i) => out.set(p.id, { label: couple.length === 2 ? `Partner ${i + 1}` : "Main person", level: "L1" }));
   }
@@ -98,8 +153,8 @@ export function suggestRoles(event: EventType, people: readonly PersonFacts[]): 
   for (const p of byCount) {
     if (out.has(p.id)) continue;
     if (isParent(p)) out.set(p.id, { label: parentLabel(p), level: "L2" });
-    else if (child(p)) out.set(p.id, { label: "Child", level: "L3" });
-    else out.set(p.id, { label: "Family or friend", level: others++ < 4 ? "L2" : "L3" });
+    else if (child(p)) out.set(p.id, { label: event === "anniversary" ? "Grandchild" : "Child", level: event === "anniversary" ? "L2" : "L3" });
+    else out.set(p.id, { label: event === "anniversary" && coupleAges.length && p.age !== undefined && p.age <= Math.min(...coupleAges) - GENERATION ? "Son or daughter" : "Family or friend", level: others++ < 4 ? "L2" : "L3" });
   }
   return out;
 }

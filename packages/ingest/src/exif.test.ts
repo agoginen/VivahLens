@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import jpeg from "jpeg-js";
 import { afterAll, describe, expect, it } from "vitest";
-import { readExif } from "./exif.js";
+import { cr3JpegPointers, readExif, tiffJpegPointers } from "./exif.js";
 import { fingerprintFile } from "./fingerprint.js";
 import { loadAnalysis } from "./images.js";
 
@@ -96,6 +96,60 @@ describe("readExif", () => {
     const hostile = Buffer.from(tiff);
     hostile.writeUInt32LE(0xfffffff0, 4);
     expect(readExif(hostile)).toEqual({});
+  });
+});
+
+describe("where a RAW keeps its JPEG pictures", () => {
+  it("follows TIFF pointers in IFD0, a sub-IFD and IFD1, largest first", () => {
+    const b = Buffer.alloc(200);
+    const entry = (o: number, tag: number, type: number, count: number, value: number) => {
+      b.writeUInt16LE(tag, o);
+      b.writeUInt16LE(type, o + 2);
+      b.writeUInt32LE(count, o + 4);
+      b.writeUInt32LE(value, o + 8);
+    };
+    b.write("II", 0, "ascii");
+    b.writeUInt16LE(42, 2);
+    b.writeUInt32LE(8, 4);
+    // IFD0 at 8: JPEGInterchangeFormat/Length, a SubIFDs pointer; next IFD at 100.
+    b.writeUInt16LE(3, 8);
+    entry(10, 0x0201, 4, 1, 5000);
+    entry(22, 0x0202, 4, 1, 300);
+    entry(34, 0x014a, 4, 1, 60);
+    b.writeUInt32LE(100, 46);
+    // Sub-IFD at 60: a JPEG-compressed single strip.
+    b.writeUInt16LE(3, 60);
+    entry(62, 0x0103, 3, 1, 6);
+    entry(74, 0x0111, 4, 1, 9000);
+    entry(86, 0x0117, 4, 1, 1_000_000);
+    b.writeUInt32LE(0, 98);
+    // IFD1 at 100: a small thumbnail.
+    b.writeUInt16LE(2, 100);
+    entry(102, 0x0201, 4, 1, 400);
+    entry(114, 0x0202, 4, 1, 20);
+    b.writeUInt32LE(0, 126);
+    expect(tiffJpegPointers(b)).toEqual([{ offset: 9000, length: 1_000_000 }, { offset: 5000, length: 300 }, { offset: 400, length: 20 }]);
+    expect(tiffJpegPointers(Buffer.from("not a tiff at all, nothing here"))).toEqual([]);
+  });
+
+  it("finds a CR3's PRVW preview from its uuid box", () => {
+    const b = Buffer.alloc(120);
+    const box = (o: number, size: number, type: string) => {
+      b.writeUInt32BE(size, o);
+      b.write(type, o + 4, "ascii");
+    };
+    box(0, 16, "ftyp");
+    b.write("crx ", 8, "ascii");
+    box(16, 104, "uuid");
+    Buffer.from([0xea, 0xf4, 0x2b, 0x5e, 0x1c, 0x98, 0x4b, 0x88, 0xb9, 0xfb, 0xb7, 0xdc, 0x40, 0x6e, 0x4d, 0x16]).copy(b, 24);
+    // 8 unknown bytes, then the PRVW box: 4 + 2 unknown, width, height, 2 unknown, JPEG size, JPEG bytes.
+    box(48, 72, "PRVW");
+    b.writeUInt16LE(1620, 62);
+    b.writeUInt16LE(1080, 64);
+    b.writeUInt32BE(50, 68);
+    b.writeUInt16BE(0xffd8, 72);
+    expect(cr3JpegPointers(b)).toEqual([{ offset: 72, length: 50 }]);
+    expect(cr3JpegPointers(Buffer.alloc(20))).toEqual([]);
   });
 });
 

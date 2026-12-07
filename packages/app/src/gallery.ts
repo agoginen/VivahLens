@@ -111,9 +111,9 @@ nav{display:flex;gap:8px;flex-wrap:wrap}
 button{font:inherit;border:1px solid var(--line);background:#fff;border-radius:999px;padding:6px 14px;cursor:pointer}
 button[aria-pressed="true"]{background:var(--accent);color:#fff;border-color:var(--accent)}
 .seg{padding:16px 24px 4px;color:var(--muted);font-size:13px;text-transform:uppercase;letter-spacing:.04em}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px;padding:12px 24px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px;padding:12px 24px;align-items:start}
 figure{margin:0;background:#fff;border:1px solid var(--line);border-radius:12px;overflow:hidden;cursor:zoom-in}
-figure img{display:block;width:100%;aspect-ratio:3/2;object-fit:cover;background:#eee}
+figure img{display:block;width:100%;height:auto;background:#eee}
 dialog{border:0;padding:0;background:#111;max-width:96vw;max-height:96vh}
 dialog::backdrop{background:rgba(0,0,0,.85)}
 dialog img{display:block;max-width:96vw;max-height:88vh;object-fit:contain}

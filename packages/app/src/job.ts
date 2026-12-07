@@ -204,6 +204,8 @@ export interface Job {
   id: string;
   createdAt: number;
   eventType: EventType;
+  /** The parts of the day this event has, when the photographer named them (an "other" event); else the event type's usual ones. */
+  parts?: string[];
   /** The dump. */
   input: string;
   /** Where everything this job makes goes. */
@@ -249,12 +251,13 @@ export const galleryDir = (output: string): string => path.join(output, "gallery
 /** The file name a selected original gets in `for-lightroom` and in an Imagen project: unique across cameras, still recognisable. */
 export const workingName = (photo: Pick<Photo, "id" | "name">): string => `${photo.id}-${path.parse(photo.name).name}`;
 
-export function newJob(opts: { eventType: EventType; input: string; output: string; engine: Engine }): Job {
+export function newJob(opts: { eventType: EventType; input: string; output: string; engine: Engine; parts?: string[] }): Job {
   return {
     version: JOB_VERSION,
     id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
     createdAt: Date.now(),
     eventType: opts.eventType,
+    ...(opts.parts && { parts: opts.parts }),
     input: opts.input,
     output: opts.output,
     phase: "scanning",

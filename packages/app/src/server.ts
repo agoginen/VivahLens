@@ -5,13 +5,13 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { z } from "zod";
-import { StyleProfileSchema, VivahError, VIP_LEVELS, type StyleProfile } from "@vivahlens/core";
+import { EVENT_TYPES, StyleProfileSchema, VivahError, VIP_LEVELS, type EventType, type StyleProfile } from "@vivahlens/core";
 import { writeZip } from "@vivahlens/delivery";
 import { BrowseError, checkFolder, createFolder, listFolder, places, startFolder, type BrowseCode } from "./browse.js";
 import { counts, delivered, ENGINES, faceFile, forLightroomDir, loadJob, newJob, thumbFile, type Job, type Photo } from "./job.js";
 import { Pipeline } from "./pipeline.js";
 import { buildServices, configureProxy, estimateRun, ServiceMonitor, sweepCollections, type Services } from "./services.js";
-import { Studio, studioDir } from "./studio.js";
+import { envWithKeys, KEY_FIELDS, settingsView, Studio, studioDir } from "./studio.js";
 import { page } from "./ui.js";
 import { WorkerPool } from "./workers/pool.js";
 
@@ -36,7 +36,7 @@ export interface RunningServer {
 
 const FolderPath = z.string().min(1).max(4096);
 const Ids = z.array(z.string().min(1).max(40)).max(10_000);
-const NewJob = z.object({ eventType: z.enum(["wedding", "birthday"]), input: FolderPath, output: FolderPath.optional() }).strict();
+const NewJob = z.object({ eventType: z.enum(EVENT_TYPES.map((e) => e.id) as [EventType, ...EventType[]]), input: FolderPath, output: FolderPath.optional(), parts: z.array(z.string().min(1).max(40)).max(20).optional() }).strict();
 const OpenJob = z.object({ output: FolderPath }).strict();
 const People = z.object({ people: z.array(z.object({ id: z.string(), label: z.string().max(60), level: z.enum(VIP_LEVELS as [string, ...string[]]) })).max(100) }).strict();
 const MergePeople = z.object({ ids: z.array(z.string().min(1).max(40)).min(2).max(20) }).strict();
@@ -73,6 +73,7 @@ const GallerySettings = z
   })
   .strict();
 const Reveal = z.object({ path: FolderPath }).strict();
+const Keys = z.object({ keys: z.record(z.enum(KEY_FIELDS.map((f) => f.name) as [string, ...string[]]), z.string().max(4096)) }).strict();
 
 const BROWSE_STATUS: Record<BrowseCode, number> = { RELATIVE: 400, MISSING: 404, NOT_A_FOLDER: 400, DENIED: 403, BAD_NAME: 400, EXISTS: 409, FAILED: 500 };
 const MAX_BODY = 2_000_000;
@@ -192,7 +193,9 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
   const token = randomBytes(24).toString("base64url");
   const studio = new Studio(opts.studioDir ?? studioDir(env));
   const pool = new WorkerPool();
-  if (!opts.services) configureProxy(env);
+  /** The environment the services see: keys from the settings page under `.env` and the process. */
+  const serviceEnv = async () => envWithKeys(env, (await studio.settings()).keys);
+  if (!opts.services) configureProxy(await serviceEnv());
   // Set once the server is listening: the Adobe redirect URI carries the port.
   let port = wantedPort;
   let services: Services = opts.services ?? {};
@@ -214,7 +217,8 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
       estimate: job && c ? estimateRun({ raw: c.raw, selected, engine: job.engine, services, scanned: job.stages.ingest === "done" }) : undefined,
       keepPreview,
       styles: await studio.styles(),
-      settings: await studio.settings(),
+      settings: settingsView(await studio.settings(), env),
+      keyFields: KEY_FIELDS,
       sampleStyle: true,
     };
   };
@@ -319,7 +323,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
         const output = b.output ? path.resolve(b.output) : defaultOutput(input);
         await fs.mkdir(output, { recursive: true });
         await pipeline?.dispose();
-        pipeline = new Pipeline(newJob({ eventType: b.eventType, input, output, engine: "sidecar" }), deps());
+        pipeline = new Pipeline(newJob({ eventType: b.eventType, input, output, engine: "sidecar", ...(b.parts?.length && { parts: b.parts }) }), deps());
         await studio.rememberJob({ input, output, eventType: b.eventType });
         void pipeline.scan();
         return send(res, 202, await state());
@@ -482,6 +486,24 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
       case "/api/services/check":
         await monitor.check();
         return send(res, 200, await state());
+      case "/api/settings/keys": {
+        // Keys from the page go to the studio's settings file, never into a log or a reply; an empty value removes one.
+        const b = parse(Keys, body);
+        const current = (await studio.settings()).keys ?? {};
+        for (const [name, value] of Object.entries(b.keys)) {
+          if (value.trim()) current[name] = value.trim();
+          else delete current[name];
+        }
+        await studio.remember({ keys: current });
+        if (!opts.services) {
+          const merged = await serviceEnv();
+          configureProxy(merged);
+          services = buildServices(merged, { redirectUri: `http://localhost:${port}/adobe/callback`, tokenFile: studio.tokenFile });
+          monitor = new ServiceMonitor(services);
+          if (!opts.skipChecks) await monitor.check();
+        }
+        return send(res, 200, await state());
+      }
       case "/api/adobe/signout":
         await services.adobe?.auth.signOut();
         return send(res, 200, await state());
@@ -506,7 +528,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
   });
   port = (server.address() as AddressInfo).port;
   if (!opts.services) {
-    services = buildServices(env, { redirectUri: `http://localhost:${port}/adobe/callback`, tokenFile: studio.tokenFile });
+    services = buildServices(await serviceEnv(), { redirectUri: `http://localhost:${port}/adobe/callback`, tokenFile: studio.tokenFile });
     monitor = new ServiceMonitor(services);
   }
   if (!opts.skipChecks) void monitor.check();

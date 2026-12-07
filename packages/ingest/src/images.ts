@@ -3,7 +3,7 @@ import path from "node:path";
 import jpeg from "jpeg-js";
 import { imageStats, VivahError, type AssetRef, type GrayImage, type ImageStats, type Preview } from "@vivahlens/core";
 import { extractEmbeddedJpeg } from "./embeddedJpeg.js";
-import { readExif, type ExifInfo } from "./exif.js";
+import { cr3JpegPointers, readExif, tiffJpegPointers, type ExifInfo } from "./exif.js";
 import { findExifSegment } from "./exifSegment.js";
 import { applyOrientation, readOrientation, type Rgba } from "./orientation.js";
 import { findXmpPacket } from "./xmp.js";
@@ -50,11 +50,71 @@ function decodeEmbedded(embedded: Uint8Array, name: string, containerOrientation
   }
 }
 
-async function readAsset(file: string): Promise<{ bytes: Uint8Array; embedded: Uint8Array; exif: ExifInfo }> {
+/** How much of a RAW is read first: enough for the metadata boxes or IFDs and, usually, the preview itself. */
+const HEAD_BYTES = 2 * 1024 * 1024;
+
+const looksLikeJpeg = (b: Uint8Array): boolean => b.length > 4 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff && b[b.length - 2] === 0xff && b[b.length - 1] === 0xd9;
+
+/**
+ * The embedded preview and the metadata of a photo, reading as little of the file as the container allows: the head
+ * holds the metadata and says where the pictures are (CR3 boxes, TIFF pointers), so a 40 MB RAW costs a couple of
+ * megabytes. When the pointers lead nowhere the whole file is read and scanned for the largest JPEG inside.
+ */
+async function readAsset(file: string): Promise<{ embedded: Uint8Array; exif: ExifInfo }> {
+  const handle = await fs.open(file, "r");
+  try {
+    const { size } = await handle.stat();
+    const head = new Uint8Array(Math.min(size, HEAD_BYTES));
+    await handle.read(head, 0, head.length, 0);
+    const isJpegFile = head[0] === 0xff && head[1] === 0xd8;
+    if (!isJpegFile) {
+      const pointers = [...cr3JpegPointers(head), ...tiffJpegPointers(head)].filter((p) => p.offset >= 0 && p.length > 1024 && p.offset + p.length <= size);
+      // The smallest picture that is still big enough makes the fastest thumbnail; the camera's preview is usually that.
+      pointers.sort((a, b) => a.length - b.length);
+      for (const p of pointers) {
+        const slice = p.offset + p.length <= head.length ? head.subarray(p.offset, p.offset + p.length) : await readRange(handle, p.offset, p.length);
+        if (looksLikeJpeg(slice) && previewIsBigEnough(slice)) return { embedded: slice, exif: readExif(head, slice) };
+      }
+    }
+  } finally {
+    await handle.close();
+  }
   const bytes = await fs.readFile(file);
   const embedded = extractEmbeddedJpeg(bytes);
   if (!embedded) throw new VivahError("ASSET_UNREADABLE", `No embedded JPEG preview found in ${path.basename(file)}`);
-  return { bytes, embedded, exif: readExif(bytes, embedded) };
+  return { embedded, exif: readExif(bytes, embedded) };
+}
+
+async function readRange(handle: fs.FileHandle, offset: number, length: number): Promise<Uint8Array> {
+  const out = new Uint8Array(length);
+  let read = 0;
+  while (read < length) {
+    const r = await handle.read(out, read, length - read, offset + read);
+    if (r.bytesRead === 0) break;
+    read += r.bytesRead;
+  }
+  return read === length ? out : out.subarray(0, read);
+}
+
+/** A preview under 1024 px on its long edge would make a soft thumbnail; the next picture is tried instead. */
+function previewIsBigEnough(jpegBytes: Uint8Array): boolean {
+  const size = jpegSize(jpegBytes);
+  return size === undefined || Math.max(size.width, size.height) >= 1024;
+}
+
+/** Width and height from a JPEG's frame header, without decoding. */
+function jpegSize(b: Uint8Array): { width: number; height: number } | undefined {
+  let i = 2;
+  while (i + 9 < b.length && b[i] === 0xff) {
+    const marker = b[i + 1]!;
+    const length = (b[i + 2]! << 8) | b[i + 3]!;
+    if ((marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) || (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf)) {
+      return { height: (b[i + 5]! << 8) | b[i + 6]!, width: (b[i + 7]! << 8) | b[i + 8]! };
+    }
+    if (marker === 0xda) return undefined;
+    i += 2 + length;
+  }
+  return undefined;
 }
 
 async function decodePreview(file: string): Promise<Rgba> {
